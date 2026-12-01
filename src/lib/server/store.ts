@@ -113,6 +113,11 @@ export interface User {
 	voiceProfiles?: VoiceProfile[];
 	/** 生放送の放送者審査状態(初回のみ) */
 	broadcaster?: BroadcasterProfile;
+	/**
+	 * アカウント削除を申し込んだ日時(ISO8601)。あれば 30 日後に実際に消す(cron/account-purge)。
+	 * 猶予期間中は今までどおり使え、取り消すとこの値が消える。
+	 */
+	deletionRequestedAt?: string;
 }
 
 /** 生放送予約(Pro ユーザーが週 1 で 30 分枠を予約) */
@@ -258,6 +263,78 @@ export async function mutateUser(
 ): Promise<User | null> {
 	await getOrCreateUser(sub);
 	return mutateDoc<User>('users', 'sub', sub, mutator);
+}
+
+// --- アカウント削除 ---
+
+/** 削除を申し込む。すでに申込み済みなら、最初の申込みの日時を保つ(猶予を延ばさない) */
+export async function requestAccountDeletion(sub: string, now = new Date()): Promise<User> {
+	const updated = await mutateUser(sub, (user) => {
+		if (user.deletionRequestedAt) return null;
+		user.deletionRequestedAt = now.toISOString();
+		return user;
+	});
+	return updated as User;
+}
+
+/** 削除の申込みを取り消す */
+export async function cancelAccountDeletion(sub: string): Promise<User> {
+	const updated = await mutateUser(sub, (user) => {
+		if (!user.deletionRequestedAt) return null;
+		delete user.deletionRequestedAt;
+		return user;
+	});
+	return updated as User;
+}
+
+/** 削除を申し込んでいる利用者(猶予中のものも含む。消してよいかは呼び出し側で判定する) */
+export async function listUsersRequestingDeletion(): Promise<User[]> {
+	const rows = await query<{ doc: User }>(
+		"SELECT doc FROM users WHERE doc ? 'deletionRequestedAt' ORDER BY doc->>'deletionRequestedAt'"
+	);
+	return rows.map((r) => r.doc);
+}
+
+/** 番組の行と、その番組の招待コードを消す */
+export async function deleteShowRow(slug: string): Promise<void> {
+	await query('DELETE FROM invites WHERE slug = $1', [slug]);
+	await query('DELETE FROM shows WHERE slug = $1', [slug]);
+}
+
+/** 利用者の番組一覧から slug を取り除く(番組が消えた時・メンバーから外れた時) */
+export async function removeShowFromUser(sub: string, slug: string): Promise<void> {
+	await mutateDoc<User>('users', 'sub', sub, (user) => {
+		if (!user.shows.includes(slug)) return null;
+		user.shows = user.shows.filter((s) => s !== slug);
+		return user;
+	});
+}
+
+/** テーブルがあるか(entitlements と unlock_codes は、初めて使う時に作られるので無いことがある) */
+async function tableExists(name: string): Promise<boolean> {
+	const rows = await query<{ t: string | null }>('SELECT to_regclass($1) AS t', [name]);
+	return rows[0]?.t != null;
+}
+
+/**
+ * 利用者に結び付いた行を消す(番組とファイルは、先に呼び出し側で消しておく)。
+ * - プランの記録・利用量・放送の予約・アカウント情報は行ごと消す
+ * - 解放コードは、アカウントとの結び付きだけ外す(コードと端末の記録は残す。買い切りの権利は端末に付くため)
+ */
+export async function deleteUserRows(sub: string): Promise<Record<string, number>> {
+	const counts: Record<string, number> = {};
+	const run = async (label: string, sql: string) => {
+		const result = await pool().query(sql, [sub]);
+		counts[label] = result.rowCount ?? 0;
+	};
+	if (await tableExists('entitlements')) await run('entitlements', 'DELETE FROM entitlements WHERE sub = $1');
+	if (await tableExists('unlock_codes'))
+		await run('unlock_codes_unlinked', 'UPDATE unlock_codes SET sub = NULL WHERE sub = $1');
+	await run('ai_usage', 'DELETE FROM ai_usage WHERE sub = $1');
+	await run('audio_gen_usage', 'DELETE FROM audio_gen_usage WHERE sub = $1');
+	await run('live_reservations', 'DELETE FROM live_reservations WHERE sub = $1');
+	await run('users', 'DELETE FROM users WHERE sub = $1');
+	return counts;
 }
 
 // --- Show ---
