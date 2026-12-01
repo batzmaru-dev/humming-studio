@@ -2,6 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { verifyAppleIdentityToken } from '$lib/server/apple';
 import { issueSession } from '$lib/server/session';
 import { getOrCreateUser } from '$lib/server/store';
+import { deletionScheduledAt } from '$lib/server/accountDeletionPlan';
 
 export const prerender = false;
 
@@ -20,5 +21,10 @@ export async function POST({ request }) {
 
 	const user = await getOrCreateUser(identity.sub);
 	const token = await issueSession(identity.sub);
-	return json({ token, user: { sub: user.sub, shows: user.shows } });
+	// 削除を申し込んだ後にサインインした場合、アプリが「取り消しますか」と案内できるよう予定日時を返す
+	// (サインインしただけでは取り消さない)
+	return json({
+		token,
+		user: { sub: user.sub, shows: user.shows, deletionScheduledAt: deletionScheduledAt(user) }
+	});
 }

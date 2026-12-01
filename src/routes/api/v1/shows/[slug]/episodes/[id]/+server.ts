@@ -1,4 +1,5 @@
 import { json, error } from '@sveltejs/kit';
+import { isOwnBlobURL } from '$lib/server/accountDeletionPlan';
 import { del } from '@vercel/blob';
 import { requireAuth } from '$lib/server/session';
 import { getShow, mutateShow, mutateUser, canPublish, type Episode } from '$lib/server/store';
@@ -100,6 +101,14 @@ export async function DELETE({ request, params }) {
 			await del(episode.audioURL);
 		} catch {
 			// Blob が既に無い場合は無視
+		}
+	}
+	// 文字起こし(VTT)も消す。以前は音声だけ消していて、文字起こしのファイルが残っていた
+	if (isOwnBlobURL(episode.transcriptURL)) {
+		try {
+			await del(episode.transcriptURL);
+		} catch {
+			// 既に無い場合は無視
 		}
 	}
 

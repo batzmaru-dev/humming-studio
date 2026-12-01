@@ -8,6 +8,8 @@ import {
 	tsunaguRssUrl
 } from '$lib/server/tsunagu-hosting';
 
+import { removeShow } from '$lib/server/accountDeletion';
+
 export const prerender = false;
 
 /** 番組詳細(オーナー+メンバー)。メンバー一覧はオーナーにのみ返す */
@@ -85,4 +87,18 @@ export async function PATCH({ request, params }) {
 		}
 	}
 	return json({ show });
+}
+
+/**
+ * 番組を削除する(オーナーのみ)。エピソードの音声・文字起こし・アートワークと、提携先に送った回も消す。
+ * 取り消せない。提携先(Castopod)の番組そのものは残るので、運営が手作業で消す(ログに出す)。
+ */
+export async function DELETE({ request, params }) {
+	const sub = await requireAuth(request);
+	const show = await getShow(params.slug);
+	if (!show) throw error(404, 'show not found');
+	if (show.ownerSub !== sub) throw error(403, 'only the owner can delete this show');
+	const result = await removeShow(show);
+	for (const w of result.warnings) console.error(`[show-delete] ${w}`);
+	return json({ ok: true, filesDeleted: result.filesDeleted });
 }
