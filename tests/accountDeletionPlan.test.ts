@@ -1,5 +1,5 @@
-// 実行: node --test tests/
-import { test } from 'node:test';
+// 実行: npx vitest run
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import {
 	DELETION_GRACE_DAYS,
