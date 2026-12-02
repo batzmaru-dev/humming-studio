@@ -118,7 +118,7 @@
 	<title>Humming Studio - 文字で編集するポッドキャストスタジオ</title>
 	<meta
 		name="description"
-		content="録音・文字起こし・ブロック編集・配信までを iPad・iPhone・Mac で完結。iPhone をワイヤレスカメラにしたマルチカム収録、AI が作る BGM/SE のサウンドステッカーまで。文字で編集するポッドキャスト制作アプリ。"
+		content="録音・文字起こし・ブロック編集・配信までを iPad・iPhone・Mac で完結。iPhone をワイヤレスカメラにしたマルチカム収録まで。文字で編集するポッドキャスト制作アプリ。"
 	/>
 </svelte:head>
 
