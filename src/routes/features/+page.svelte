@@ -34,7 +34,7 @@
 			title: '音・BGM',
 			items: [
 				['本格ミキサー内蔵', '3バンド EQ・パン・フェーダーのチャンネルストリップ。マスターと BGM レーンも。'],
-				['サウンドステッカー(AI 生成)', 'BGM / SE をプロンプトから AI 生成し、声(タイトルコール)や効果音を重ねて 1 本のジングルに。編集画面のサウンドメニューから挿入。'],
+				['サウンドステッカー', 'タイトルコールなどの声を録って、サウンドプリセットに登録。編集画面のサウンドメニューから挿入。'],
 				['サウンドプリセット', 'よく使う SE / BGM を番組プリセットに登録して、ワンタップ挿入。']
 			]
 		},
@@ -70,7 +70,7 @@
 	<title>機能・仕様 - Humming Studio</title>
 	<meta
 		name="description"
-		content="Humming Studio の機能一覧。収録・文字起こし・ブロック編集・ミキサー・サウンドステッカー(AI 生成 BGM/SE)・iPhone ワイヤレスカメラ・マルチカム映像・ホスティング/RSS 配信まで。"
+		content="Humming Studio の機能一覧。収録・文字起こし・ブロック編集・ミキサー・サウンドプリセット・iPhone ワイヤレスカメラ・マルチカム映像・ホスティング/RSS 配信まで。"
 	/>
 </svelte:head>
 
@@ -78,7 +78,7 @@
 	<span class="badge preset-outlined-primary-500 mb-5">機能・仕様</span>
 	<h1 class="text-3xl font-bold sm:text-4xl">Humming Studio でできること</h1>
 	<p class="mx-auto mt-4 max-w-2xl text-surface-300">
-		収録から配信まで。基本の文字起こしは端末内で完結し、AI 生成やクラウド高精度文字起こしは必要なときだけ選べます。
+		収録から配信まで。基本の文字起こしは端末内で完結し、クラウド高精度文字起こしは必要なときだけ選べます。
 	</p>
 </section>
 
@@ -125,14 +125,13 @@
 				<p class="mt-1 text-sm text-surface-400">番組を “仕事” にする人へ。</p>
 				<ul class="mt-4 space-y-2 text-sm text-surface-300">
 					<li>・プレミアム文字起こし(クラウド高精度・月 360 分)</li>
-					<li>・サウンドステッカーの AI 生成(BGM / SE・月 5 回)</li>
 					<li>・書き出し無制限(音声・動画)</li>
 					<li>・番組ホスティング & RSS 配信</li>
 				</ul>
 			</div>
 		</div>
 		<p class="mt-6 text-center text-xs text-surface-500">
-			BGM / SE 生成のお試しは、無料ユーザーも 1 回まで。仕様は開発中のため変更されることがあります。
+			仕様は開発中のため変更されることがあります。
 		</p>
 	</div>
 </section>
