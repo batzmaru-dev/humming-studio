@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { env } from '$env/dynamic/private';
 import { issueSession } from '$lib/server/session';
 import { resetBgmCatalogCache } from '$lib/server/bgmCatalog';
+import { resetBgmStars } from '$lib/server/bgmStars';
 import { BGM_DOWNLOAD_LIMITS, resetBgmRateLimitDb } from '$lib/server/bgmRateLimit';
 import { BGM_MESSAGES } from '$lib/server/bgmHttp';
 import * as apiCatalog from '../src/routes/api/v1/bgm/catalog/+server';
@@ -19,6 +20,7 @@ beforeEach(async () => {
 	await resetTestDb();
 	resetBgmRateLimitDb();
 	resetBgmCatalogCache();
+	resetBgmStars();
 	env.BGM_PUBLIC_API_SECRET = SECRET;
 	env.SESSION_SECRET = 'test-session-secret';
 });
@@ -255,10 +257,10 @@ describe('GET /bgm/file(公開・サインイン不要)', () => {
 
 	test('準備中の案内ページと、つながらない時の案内ページは見出しが違う', async () => {
 		env.BGM_PUBLIC_API_SECRET = undefined;
-		expect(await (await call(path)).text()).toContain('BGM カタログは準備中です</h1>');
+		expect(await (await call(path)).text()).toContain('BGM広場は準備中です</h1>');
 		env.BGM_PUBLIC_API_SECRET = SECRET;
 		stubPortal(() => jsonRes(500, { ok: false, error: 'x' }));
-		expect(await (await call(path)).text()).toContain('BGM カタログにつながりませんでした</h1>');
+		expect(await (await call(path)).text()).toContain('BGM広場につながりませんでした</h1>');
 	});
 });
 
@@ -275,6 +277,7 @@ describe('/bgm のページの読み込み', () => {
 		const { out, headers } = await run();
 		expect(out).toMatchObject({ license: PORTAL_CATALOG.license });
 		expect(JSON.stringify(out)).not.toContain('http');
+		// CDN に持たせるのは元と同じ 5 分(スターの数のために縮めない。関数の呼び出しと DB の読み出しを増やさないため)
 		expect(headers['cache-control']).toContain('s-maxage=300');
 		const { rows } = await testDb().query<{ t: string | null }>(`SELECT to_regclass('bgm_download_counts') AS t`);
 		expect(rows[0].t).toBeNull();

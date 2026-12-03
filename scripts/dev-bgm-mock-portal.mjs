@@ -2,7 +2,7 @@
 // 開発専用: つなぐポータルの BGM 公開 API(/api/public/bgm/*)の代わりをする小さなサーバー。
 // 本番の秘密もポータルも使わずに、/bgm と /api/v1/bgm/* を手元で動かして見た目と動きを確かめるためのもの。
 //
-//   BGM_PUBLIC_API_SECRET=test-secret node scripts/dev-bgm-mock-portal.mjs      # 既定 http://127.0.0.1:8787
+//   BGM_PUBLIC_API_SECRET=test-secret node scripts/dev-bgm-mock-portal.mjs      # 既定 http://127.0.0.1:8787(MOCK_PORT で変える)
 //
 //   別の端末で:
 //   BGM_PUBLIC_API_SECRET=test-secret BGM_PORTAL_BASE_URL=http://127.0.0.1:8787 npm run dev
@@ -10,7 +10,7 @@
 //
 // - 署名はポータル(apps/secretary/lib/bgm/signature.ts)と同じ方法で確かめ、合わなければ 401 を返す
 //   (= Humming Studio 側の署名の作り方の通し確認にもなる)
-// - 曲は 40 曲の作り物。ファイルは短い正弦波の WAV(形式の指定が mp3 でも中身は WAV。ブラウザはどちらも再生できる)
+// - 曲は 299 曲の作り物(MOCK_TRACKS / MOCK_AI_TRACKS で変えられる)。ファイルは短い正弦波の WAV(形式の指定が mp3 でも中身は WAV。ブラウザはどちらも再生できる)
 // - 失敗を試す: MOCK_FAIL=500 / 401 / timeout で全部の応答をその失敗にする。track=trk_missing は 404
 //
 // 本番では使わない(vercel のビルドにも含まれない scripts/ に置く)。
@@ -40,29 +40,41 @@ const USES = ['オープニング', 'トークの後ろ', 'コーナー転換', 
 const WORDS = ['朝の', '夜更けの', '週末の', '雨上がりの', '帰り道の', '真昼の', 'となりの', 'いつもの'];
 const NOUNS = ['ラジオ', 'カフェ', '散歩', 'ニュース', '会議', '放課後', '商店街', 'スタジオ'];
 
-const TRACKS = Array.from({ length: 40 }, (_, i) => {
-	const ai = i % 3 === 0;
-	const tempo = 70 + ((i * 13) % 80);
+// 本番と同じ 299 曲(うち 99 曲が AI 生成)。本番の一覧は新しい順で、後から入った AI 生成の曲が先頭に固まっているので、
+// それに合わせて先頭の 99 曲を AI 生成にする(BGM広場の既定の並び「おすすめ順」が散らすことを確かめるため)。
+// 一部の曲は場面が欠けている(その曲に無い場面を選んだ時の振る舞いを確かめるため)
+const TRACK_COUNT = Number(process.env.MOCK_TRACKS ?? 299);
+const AI_COUNT = Math.min(TRACK_COUNT, Number(process.env.MOCK_AI_TRACKS ?? 99));
+const GENRES = ['ローファイ', 'ジャズ', 'アコースティック', 'エレクトロ', 'ピアノ', 'ファンク'];
+
+const TRACKS = Array.from({ length: TRACK_COUNT }, (_, i) => {
+	const ai = i < AI_COUNT;
+	const tempo = i % 11 === 0 ? null : 70 + ((i * 13) % 80);
 	const full = 60 + ((i * 17) % 120);
+	const cues = {
+		intro: { sec: 8 + (i % 5), loop_sec: null },
+		bed: { sec: 32, loop_sec: 32 },
+		sting: { sec: 3, loop_sec: null },
+		outro: { sec: 12, loop_sec: null },
+		mix: { sec: full, loop_sec: null }
+	};
+	if (i % 7 === 3) delete cues.bed;
+	if (i % 9 === 4) delete cues.sting;
+	if (i % 23 === 5) delete cues.mix;
 	return {
 		id: `trk_mock_${String(i + 1).padStart(3, '0')}`,
-		title: `${WORDS[i % WORDS.length]}${NOUNS[(i * 3) % NOUNS.length]}${i % 5 === 0 ? ' (long title for wrapping check)' : ''}`,
+		title: `${WORDS[i % WORDS.length]}${NOUNS[(i * 3) % NOUNS.length]} ${i + 1}${i % 25 === 0 ? ' (long title for wrapping check)' : ''}`,
 		tags: [
 			{ key: '雰囲気', value: MOODS[i % MOODS.length] },
 			{ key: '用途', value: USES[i % USES.length] },
+			{ key: 'ジャンル', value: GENRES[(i * 5) % GENRES.length] },
 			{ key: '生成', value: ai ? 'AI(ACE-Step)' : '作曲エンジン' }
 		],
 		tempo,
 		key: 'C',
 		mode: i % 2 ? 'minor' : 'major',
 		ai_generated: ai,
-		cues: {
-			intro: { sec: 8 + (i % 5), loop_sec: null },
-			bed: { sec: 32, loop_sec: 32 },
-			sting: { sec: 3, loop_sec: null },
-			outro: { sec: 12, loop_sec: null },
-			mix: { sec: full, loop_sec: null }
-		}
+		cues
 	};
 });
 
@@ -77,8 +89,10 @@ function verify(req, url) {
 }
 
 const FREQ = { intro: 523.25, bed: 392, sting: 659.25, outro: 329.63, mix: 440 };
+/** 場面ごとの長さ(秒)。続けて聴く・曲の終わりで次へ進む・ループを確かめられるよう、短くしてある */
+const SECONDS = { intro: 3, bed: 2, sting: 1.5, outro: 3, mix: 6 };
 
-/** 2 秒の正弦波(16bit モノラル 22.05kHz)の WAV */
+/** 正弦波(16bit モノラル 22.05kHz)の WAV */
 function toneWav(freq, seconds = 2, rate = 22050) {
 	const n = Math.floor(seconds * rate);
 	const buf = Buffer.alloc(44 + n * 2);
@@ -113,13 +127,29 @@ createServer((req, res) => {
 	// 音声そのもの(S3 の期限つき URL の代わり。署名は要らない)
 	const audio = url.pathname.match(/^\/audio\/([\w.-]+)\/(intro|bed|sting|outro|mix)\.(mp3|wav)$/);
 	if (audio) {
-		const wav = toneWav(FREQ[audio[2]]);
-		res.writeHead(200, {
+		// 曲ごとに音の高さを少しずらす(曲が替わったことが耳で分かるように)
+		const n = Number(audio[1].match(/(\d+)$/)?.[1] ?? 0);
+		const wav = toneWav(FREQ[audio[2]] * Math.pow(2, (n % 12) / 12), SECONDS[audio[2]]);
+		// 分割読み込み(Range)に答える。S3 は答えるので、シーク(再生位置の移動)の確認をそろえるため
+		const range = String(req.headers.range ?? '').match(/^bytes=(\d*)-(\d*)$/);
+		const headers = {
 			'content-type': 'audio/wav',
-			'content-length': wav.length,
 			'content-disposition': `attachment; filename="${audio[1]}-${audio[2]}.wav"`,
-			'accept-ranges': 'none'
-		});
+			'accept-ranges': 'bytes'
+		};
+		if (range && (range[1] || range[2])) {
+			const start = range[1] ? Number(range[1]) : Math.max(0, wav.length - Number(range[2]));
+			const end = range[1] && range[2] ? Math.min(Number(range[2]), wav.length - 1) : wav.length - 1;
+			if (start >= wav.length || start > end) {
+				res.writeHead(416, { 'content-range': `bytes */${wav.length}` });
+				res.end();
+				return;
+			}
+			res.writeHead(206, { ...headers, 'content-length': end - start + 1, 'content-range': `bytes ${start}-${end}/${wav.length}` });
+			res.end(wav.subarray(start, end + 1));
+			return;
+		}
+		res.writeHead(200, { ...headers, 'content-length': wav.length });
 		res.end(wav);
 		return;
 	}
@@ -136,7 +166,9 @@ createServer((req, res) => {
 		const fmt = url.searchParams.get('fmt') ?? 'mp3';
 		if (!(cue in FREQ) || !['mp3', 'wav'].includes(fmt))
 			return send(res, 400, { ok: false, error: 'cue と fmt の指定が正しくありません' });
-		if (!TRACKS.some((t) => t.id === track)) return send(res, 404, { ok: false, error: '曲が見つかりません' });
+		const found = TRACKS.find((t) => t.id === track);
+		if (!found) return send(res, 404, { ok: false, error: '曲が見つかりません' });
+		if (!found.cues[cue]) return send(res, 404, { ok: false, error: 'この場面のファイルはありません' });
 		return send(res, 200, {
 			ok: true,
 			url: `http://${req.headers.host}/audio/${encodeURIComponent(track)}/${cue}.${fmt}?expires=${Date.now() + 900_000}`,

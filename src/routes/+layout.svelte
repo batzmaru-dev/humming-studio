@@ -29,7 +29,7 @@
 			</a>
 			<div class="ml-auto flex items-center gap-4 text-sm sm:gap-5">
 				<a href="/features" class="hidden text-surface-300 hover:text-surface-50 sm:inline">機能</a>
-				<a href="/bgm" class="hidden text-surface-300 hover:text-surface-50 sm:inline">BGM</a>
+				<a href="/bgm" class="hidden text-surface-300 hover:text-surface-50 sm:inline">BGM広場</a>
 				<a href="/news" class="hidden text-surface-300 hover:text-surface-50 sm:inline">お知らせ</a>
 				<a href="/terms" class="hidden text-surface-300 hover:text-surface-50 sm:inline">利用規約</a>
 				<a href="/privacy" class="hidden text-surface-300 hover:text-surface-50 sm:inline"
@@ -61,7 +61,7 @@
 				>運営: <a href="https://tsunagu-hito.com" class="anchor">合同会社ツナギビト</a></span
 			>
 			<a href="/features" class="hover:text-surface-200">機能</a>
-			<a href="/bgm" class="hover:text-surface-200">無料 BGM カタログ</a>
+			<a href="/bgm" class="hover:text-surface-200">BGM広場</a>
 			<a href="/news" class="hover:text-surface-200">お知らせ</a>
 			<a href="/terms" class="hover:text-surface-200">利用規約</a>
 			<a href="/privacy" class="hover:text-surface-200">プライバシーポリシー</a>
