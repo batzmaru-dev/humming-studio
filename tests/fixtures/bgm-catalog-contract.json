@@ -1,0 +1,38 @@
+{
+	"license": {
+		"common": ["商用利用を含めて自由に使えます。", "クレジット表記は任意です。", "曲だけを配ったり売ったりすることは禁止です。"],
+		"engine": "楽器音源は CC0 のものだけを使っています。",
+		"ai": "AI で生成した曲です。既存の曲に似ていないことは保証しません。"
+	},
+	"tracks": [
+		{
+			"id": "trk_cat_lofi_003",
+			"title": "ローファイの朝",
+			"tags": [
+				{ "key": "雰囲気", "value": "落ち着いた" },
+				{ "key": "生成", "value": "作曲エンジン" }
+			],
+			"tempo": 82,
+			"key": "F",
+			"mode": "major",
+			"aiGenerated": false,
+			"cues": {
+				"intro": { "sec": 8.5, "loopSec": null },
+				"bed": { "sec": 32, "loopSec": 32 },
+				"mix": { "sec": 120.2, "loopSec": null }
+			}
+		},
+		{
+			"id": "trk_cat_ace_010",
+			"title": "AI の夕方",
+			"tags": [{ "key": "生成", "value": "AI(ACE-Step)" }],
+			"tempo": null,
+			"key": null,
+			"mode": null,
+			"aiGenerated": true,
+			"cues": {
+				"sting": { "sec": 3, "loopSec": null }
+			}
+		}
+	]
+}
