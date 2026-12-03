@@ -113,8 +113,6 @@ export interface User {
 	createdAt: string;
 	storageUsed: number;
 	shows: string[]; // slugs
-	/** 無料お試しの BGM/SE 生成を消費済みか(生涯 1 回) */
-	freeAudioGenUsed?: boolean;
 	/** 「声を守る」ボイスプロファイル(端末間で共有) */
 	voiceProfiles?: VoiceProfile[];
 	/** 生放送の放送者審査状態(初回のみ) */
@@ -155,10 +153,6 @@ export const LIMITS = {
 	bytesPerEpisode: 500 * 1024 * 1024, // 500MB
 	/** サブスク(Pro)のクラウド文字起こし上限(秒/月) */
 	transcriptionSecondsPerMonth: 360 * 60,
-	/** サブスク(Pro)の BGM/SE 生成上限(回/月) */
-	audioGenerationsPerMonth: 5,
-	/** 無料ユーザーが試せる BGM/SE 生成(生涯・合計) */
-	freeAudioGenerationsTotal: 1,
 	/** 生放送 1 枠の長さ(分) */
 	liveSlotMinutes: 30,
 	/** 予約を受け付ける先の日数(今日から) */
@@ -337,6 +331,7 @@ export async function deleteUserRows(sub: string): Promise<Record<string, number
 	if (await tableExists('unlock_codes'))
 		await run('unlock_codes_unlinked', 'UPDATE unlock_codes SET sub = NULL WHERE sub = $1');
 	await run('ai_usage', 'DELETE FROM ai_usage WHERE sub = $1');
+	// BGM/SE の AI 生成は 2026-12 に終了し、この表に書く処理は無くなった。表を落とすまでは消す行を残す
 	await run('audio_gen_usage', 'DELETE FROM audio_gen_usage WHERE sub = $1');
 	await run('live_reservations', 'DELETE FROM live_reservations WHERE sub = $1');
 	await run('users', 'DELETE FROM users WHERE sub = $1');
@@ -414,30 +409,6 @@ export async function getTranscriptionUsage(sub: string): Promise<number> {
 		[sub, month]
 	);
 	return Number(rows[0]?.seconds ?? 0);
-}
-
-// --- AI 使用量(BGM/SE 生成メータリング) ---
-
-/** 今月の生成回数 */
-export async function getAudioGenUsage(sub: string): Promise<number> {
-	const month = new Date().toISOString().slice(0, 7);
-	const rows = await query<{ count: number }>(
-		'SELECT count FROM audio_gen_usage WHERE sub = $1 AND month = $2',
-		[sub, month]
-	);
-	return Number(rows[0]?.count ?? 0);
-}
-
-/** 今月の生成回数を 1 加算して合計を返す(原子的 UPSERT) */
-export async function addAudioGenUsage(sub: string): Promise<number> {
-	const month = new Date().toISOString().slice(0, 7);
-	const rows = await query<{ count: number }>(
-		`INSERT INTO audio_gen_usage (sub, month, count) VALUES ($1, $2, 1)
-		 ON CONFLICT (sub, month) DO UPDATE SET count = audio_gen_usage.count + 1
-		 RETURNING count`,
-		[sub, month]
-	);
-	return Number(rows[0]?.count ?? 1);
 }
 
 // --- 生放送: 放送者オンボーディング(ユーザー doc 上の審査状態) ---
@@ -684,6 +655,7 @@ CREATE TABLE IF NOT EXISTS ai_usage (
 	seconds double precision NOT NULL DEFAULT 0,
 	PRIMARY KEY (sub, month)
 );
+-- BGM/SE の AI 生成(2026-12 終了)の利用量。もう書かない。本番の表を落とすのは別の判断(件数を確かめてから)
 CREATE TABLE IF NOT EXISTS audio_gen_usage (
 	sub   text NOT NULL,
 	month text NOT NULL,

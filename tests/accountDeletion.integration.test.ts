@@ -13,7 +13,6 @@ import {
 	cancelAccountDeletion,
 	listUsersRequestingDeletion,
 	addTranscriptionUsage,
-	addAudioGenUsage,
 	type Show,
 	type User
 } from '$lib/server/store';
@@ -99,9 +98,11 @@ async function seed() {
 	await createInvite('carol-show');
 
 	await addTranscriptionUsage('alice', 120);
-	await addAudioGenUsage('alice');
 	await addTranscriptionUsage('carol', 60);
 	const db = testDb();
+	// BGM/SE の AI 生成(2026-12 終了)の利用量。書く処理は無くなったが、本番の表に残った行も
+	// アカウント削除で消えることを確かめる
+	await db.query(`INSERT INTO audio_gen_usage (sub, month, count) VALUES ('alice', '2026-11', 1)`);
 	await db.query(
 		`INSERT INTO entitlements (source, ref, sub, plan) VALUES ('appstore', 'tx-alice', 'alice', 'pro'), ('stripe', 'sub-carol', 'carol', 'pro')`
 	);

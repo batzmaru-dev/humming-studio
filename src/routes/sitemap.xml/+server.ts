@@ -3,7 +3,7 @@
 export const prerender = true;
 
 const SITE = 'https://humming-studio.com';
-const PATHS = ['/', '/features', '/terms', '/privacy', '/takedown'];
+const PATHS = ['/', '/features', '/bgm', '/terms', '/privacy', '/takedown'];
 
 export function GET() {
 	const urls = PATHS.map((p) => `\t<url><loc>${SITE}${p}</loc></url>`).join('\n');
