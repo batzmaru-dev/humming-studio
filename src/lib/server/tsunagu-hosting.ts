@@ -86,10 +86,61 @@ export interface TsunaguPodcast {
 	title: string;
 	feed_url: string;
 	cover_url: string;
+	/** フィードに連絡先メール(itunes:email)を出しているか。2026-12-03 に Castopod 側へ追加 */
+	owner_email_in_feed?: boolean;
 }
 
 const DEFAULT_COVER_URL = 'https://humming-studio.com/default-cover.png';
-const FALLBACK_OWNER_EMAIL = 'info@tsunagu-hito.com';
+export const FALLBACK_OWNER_EMAIL = 'info@tsunagu-hito.com';
+
+/**
+ * メールアドレスの形か。Castopod(CodeIgniter の valid_email = PHP の FILTER_VALIDATE_EMAIL)が
+ * 受け付ける範囲より狭めにとる(ここを通したのに Castopod で 400 になると番組の作成ごと失敗するため)。
+ * ASCII のみ・ローカル部 64 文字以内・全体 254 文字以内・ドメインはドット区切りでトップレベルは英字 2 文字以上。
+ * ドメインのラベルで 3・4 文字目が "--" のもの(xn-- を除く)も弾く。CodeIgniter の valid_email は
+ * ドメインを idn_to_ascii(UTS46)に通してから検査し、ICU はこの形を誤り(HYPHEN_3_4)として返すため。
+ * (xn-- の punycode が正しいかまではここで確かめない。作成時に弾かれた場合は createPodcast が
+ *  アドレス無しで作り直す)
+ */
+const EMAIL_PATTERN =
+	/^[A-Za-z0-9!#$%&'*+\/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+\/=?^_`{|}~-]+)*@(?:(?!(?![xX][nN])[A-Za-z0-9]{2}--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
+
+/**
+ * 利用者が自分で入れた連絡先メールか。そうなら前後の空白を除いたアドレスを、違えば null を返す。
+ * 予備のアドレス(FALLBACK_OWNER_EMAIL)と同じ文字列でも、利用者が入れたものなら利用者のものとして扱う。
+ */
+export function userOwnerEmail(raw: string | null | undefined): string | null {
+	if (typeof raw !== 'string') return null;
+	const email = raw.trim();
+	if (email === '' || email.length > 254) return null;
+	if (email.indexOf('@') > 64) return null;
+	return EMAIL_PATTERN.test(email) ? email : null;
+}
+
+/**
+ * Castopod に送る連絡先メールの項目(owner_email / owner_email_in_feed)。
+ * 利用者が入れた番組だけフィードに出す(Spotify 等の所有確認に要る)。入れていない番組は
+ * 予備のアドレスを owner_email に入れ(Castopod の必須項目のため)、フィードには出さない
+ * (運営のアドレスを利用者の番組のフィードに載せない)。
+ */
+function ownerEmailFields(raw: string | null | undefined): {
+	owner_email: string;
+	owner_email_in_feed: 'yes' | 'no';
+} {
+	const email = userOwnerEmail(raw);
+	return email
+		? { owner_email: email, owner_email_in_feed: 'yes' }
+		: { owner_email: FALLBACK_OWNER_EMAIL, owner_email_in_feed: 'no' };
+}
+
+/**
+ * ログ・応答に出す失敗の理由から、メールアドレスらしい部分を伏せる。
+ * Castopod の応答本文(JSON や HTML でエスケープされていることがある)がそのまま入るため、
+ * 元のアドレスとの一致ではなく「@ を含む空白区切りのまとまり」をまるごと伏せる。
+ */
+export function redactEmails(message: string): string {
+	return message.replace(/\S*@\S*/g, '<email>');
+}
 
 /**
  * Humming Studio の slug([a-z0-9-]{3,40})から Castopod の handle([a-zA-Z0-9_]{1,32})を作る。
@@ -165,57 +216,89 @@ export const tsunaguHosting = {
 		if (params.artworkURL) covers.push(params.artworkURL);
 		covers.push(DEFAULT_COVER_URL);
 
-		let lastError: unknown;
-		for (const coverURL of covers) {
-			let cover: Blob;
-			try {
-				cover = await fetchBlob(coverURL);
-			} catch (e) {
-				lastError = e;
-				continue;
-			}
-			for (let n = 1; n <= 5; n++) {
-				const suffix = n === 1 ? '' : `_${n}`;
-				const handle = base.slice(0, 32 - suffix.length) + suffix;
-				const form = new FormData();
-				form.set('created_by', String(c.userId));
-				form.set('title', params.title.slice(0, 128));
-				form.set('handle', handle);
-				// Castopod は説明が必須
-				form.set('description', params.description.trim() || params.title);
-				form.set('owner_name', params.author || params.title);
-				form.set('owner_email', params.ownerEmail || FALLBACK_OWNER_EMAIL);
-				// Castopod は publisher をフィードの itunes:author に出す。番組の発信者名を入れる
-				form.set('publisher', params.author || params.title);
-				form.set('cover', cover, coverFilename(cover));
+		const attempt = async (owner: ReturnType<typeof ownerEmailFields>): Promise<TsunaguPodcast> => {
+			let lastError: unknown;
+			for (const coverURL of covers) {
+				let cover: Blob;
 				try {
-					return await th<TsunaguPodcast>('/podcasts', {
-						method: 'POST',
-						body: form,
-						timeoutMs: 120_000
-					});
+					cover = await fetchBlob(coverURL);
 				} catch (e) {
 					lastError = e;
-					if (e instanceof TsunaguHostingError && e.status === 409) continue; // handle 重複 → 次の候補
-					break; // 400(カバー不適合など)→ 次のカバーで試す
+					continue;
 				}
+				for (let n = 1; n <= 5; n++) {
+					const suffix = n === 1 ? '' : `_${n}`;
+					const handle = base.slice(0, 32 - suffix.length) + suffix;
+					const form = new FormData();
+					form.set('created_by', String(c.userId));
+					// 連絡先メールは title / description より前に置く(FrankenPHP の multipart は、
+					// 日本語を含む長い値の後ろにある項目を読み落とすことがあるため)
+					form.set('owner_email', owner.owner_email);
+					form.set('owner_email_in_feed', owner.owner_email_in_feed);
+					form.set('title', params.title.slice(0, 128));
+					form.set('handle', handle);
+					// Castopod は説明が必須
+					form.set('description', params.description.trim() || params.title);
+					form.set('owner_name', params.author || params.title);
+					// Castopod は publisher をフィードの itunes:author に出す。番組の発信者名を入れる
+					form.set('publisher', params.author || params.title);
+					form.set('cover', cover, coverFilename(cover));
+					try {
+						return await th<TsunaguPodcast>('/podcasts', {
+							method: 'POST',
+							body: form,
+							timeoutMs: 120_000
+						});
+					} catch (e) {
+						lastError = e;
+						if (e instanceof TsunaguHostingError && e.status === 409) continue; // handle 重複 → 次の候補
+						break; // 400(カバー不適合など)→ 次のカバーで試す
+					}
+				}
+				if (!(lastError instanceof TsunaguHostingError && lastError.status === 400)) break;
 			}
-			if (!(lastError instanceof TsunaguHostingError && lastError.status === 400)) break;
+			throw lastError instanceof Error ? lastError : new Error('番組を作成できませんでした');
+		};
+
+		const owner = ownerEmailFields(params.ownerEmail);
+		try {
+			return await attempt(owner);
+		} catch (e) {
+			// 利用者のアドレスを Castopod の valid_email が受け付けなかった場合(こちらの検査との差)も、
+			// 既定のカバーまで 400 になる。番組の作成(=初回公開)ごと失敗させず、アドレス無しで作り直す。
+			// フィードにはアドレスが出ないので、運営が気づけるようログに残す(アドレスそのものは出さない)
+			if (owner.owner_email_in_feed === 'yes' && e instanceof TsunaguHostingError && e.status === 400) {
+				console.error(
+					`[tsunagu-hosting] podcast create rejected (400) with owner email; retrying without it: slug=${params.slug} (${redactEmails(e.message)})`
+				);
+				return attempt(ownerEmailFields(undefined));
+			}
+			throw e;
 		}
-		throw lastError instanceof Error ? lastError : new Error('番組を作成できませんでした');
 	},
 
-	/** 番組のタイトル・説明・発信者名を Castopod 側にも反映する(送った項目だけ更新) */
+	/**
+	 * 番組のタイトル・説明・発信者名・連絡先メールを Castopod 側にも反映する(送った項目だけ更新)。
+	 * ownerEmail: undefined なら触らない。利用者のアドレスならそれをフィードに出す。
+	 * 空文字(またはメールの形でない値)なら予備のアドレスを入れてフィードには出さない。
+	 */
 	updatePodcast: async (params: {
 		podcastId: number;
 		title?: string;
 		description?: string;
 		author?: string;
+		ownerEmail?: string;
 	}): Promise<TsunaguPodcast> => {
 		const c = cfg();
 		if (!c) throw new Error('つなぐホスティングが未設定です');
 		const form = new FormData();
 		form.set('updated_by', String(c.userId));
+		// 連絡先メールは title / description より前に置く(createPodcast と同じ理由)
+		if (params.ownerEmail !== undefined) {
+			const owner = ownerEmailFields(params.ownerEmail);
+			form.set('owner_email', owner.owner_email);
+			form.set('owner_email_in_feed', owner.owner_email_in_feed);
+		}
 		if (params.title !== undefined) form.set('title', params.title.slice(0, 128));
 		if (params.description !== undefined && params.description.trim() !== '')
 			form.set('description', params.description);

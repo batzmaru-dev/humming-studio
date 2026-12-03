@@ -1,5 +1,6 @@
 import { getShow, mutateShow, type Episode, type Show } from '$lib/server/store';
-import { tsunaguHosting } from '$lib/server/tsunagu-hosting';
+import { redactEmails, tsunaguHosting, type TsunaguPodcast } from '$lib/server/tsunagu-hosting';
+import { notifySlack } from '$lib/server/pro';
 
 // Humming Studio の番組・エピソードを つなぐホスティング(Castopod)へ送る手順をまとめる。
 // 公開時の自動同期(episodes POST)と、運営による既存番組の移行(admin API)の両方がここを使う。
@@ -21,7 +22,19 @@ function pending(show: Show): Episode[] {
 export async function ensureTsunaguPodcast(slug: string): Promise<Show | null> {
 	const show = await getShow(slug);
 	if (!show) return null;
-	if (show.tsunaguPodcastId) return show;
+	if (show.tsunaguPodcastId) {
+		// 連絡先メールの変更を送れていない番組は、公開のついでに送り直す(失敗しても公開は止めない)
+		if (show.tsunaguOwnerEmailPending) {
+			try {
+				await pushOwnerEmail(show);
+			} catch (e) {
+				console.error(
+					`[tsunagu-hosting] owner email retry failed for show=${slug}: ${redactEmails(e instanceof Error ? e.message : String(e))}`
+				);
+			}
+		}
+		return show;
+	}
 
 	const podcast = await tsunaguHosting.createPodcast({
 		slug: show.slug,
@@ -45,6 +58,47 @@ export async function ensureTsunaguPodcast(slug: string): Promise<Show | null> {
 		if (s.episodes.filter(syncable).length === 0) s.tsunaguFeedMigratedAt = new Date().toISOString();
 		return s;
 	});
+}
+
+/**
+ * 番組の連絡先メールを Castopod へ送る(meta を渡せばタイトル・説明・発信者名も同じ呼び出しで送る)。
+ * 成功したら「未反映」の印(tsunaguOwnerEmailPending)を消し、失敗したら印を立てて例外を投げ直す。
+ * 印が立っている間は、次の保存・公開・運営の syncOwnerEmail で送り直す。
+ * 印を新しく立てたときだけ運営に Slack で知らせる(アドレスそのものは書かない)。
+ */
+export async function pushOwnerEmail(
+	show: Show,
+	meta?: { title: string; description: string; author: string }
+): Promise<TsunaguPodcast> {
+	if (!show.tsunaguPodcastId) throw new Error('not linked to castopod');
+	const sentEmail = show.ownerEmail ?? '';
+	try {
+		const podcast = await tsunaguHosting.updatePodcast({
+			podcastId: show.tsunaguPodcastId,
+			...(meta ?? {}),
+			ownerEmail: sentEmail
+		});
+		if (show.tsunaguOwnerEmailPending) {
+			await mutateShow(show.slug, (s) => {
+				// 送っている間に利用者がアドレスを変えていたら、印は残す(そちらの保存が送り直す)
+				if (!s.tsunaguOwnerEmailPending || (s.ownerEmail ?? '') !== sentEmail) return null;
+				delete s.tsunaguOwnerEmailPending;
+				return s;
+			});
+		}
+		return podcast;
+	} catch (e) {
+		if (!show.tsunaguOwnerEmailPending) {
+			await mutateShow(show.slug, (s) => {
+				s.tsunaguOwnerEmailPending = true;
+				return s;
+			});
+			await notifySlack(
+				`⚠️ 番組の連絡先メールを つなぐホスティング に反映できませんでした(show=${show.slug})。次の保存・公開で自動で送り直します。続く場合は admin API の syncOwnerEmail を slug 指定で実行してください。`
+			);
+		}
+		throw e;
+	}
 }
 
 /** エピソード1件を Castopod に作成・公開し、Castopod 側の ID を控える */
