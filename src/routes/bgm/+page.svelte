@@ -6,7 +6,7 @@
 	// - 試聴・ダウンロードは押した時だけ /bgm/file から期限つき URL をもらう(最初の表示では音声を読み込まない)
 	// コメントは今回は作らない(誰が書けるか・公開前に確認するかを確認中)。足す時は、行の「…」の中と
 	// プレーヤーの右側(ダウンロードの隣)に入口を置く想定(hiroba-impl.md に案)
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import type { BgmCue, BgmTrack } from '$lib/bgm';
 	import {
@@ -15,13 +15,20 @@
 		HIDDEN_TAG_KEYS,
 		SEEK_STEP_SEC,
 		SORT_OPTIONS,
+		canAutoMore,
 		filterTracks,
 		fmtSec,
 		isFiltering,
 		keyAction,
+		LIST_STEP,
 		lengthOf,
+		listKey,
 		mainTags,
+		moreRows,
+		rowsToRender,
 		sortTracks,
+		syncListWindow,
+		type ListWindow,
 		type SortKey,
 		type TrackFilter
 	} from '$lib/bgmPlayer';
@@ -180,7 +187,7 @@
 	let sortCounts = $state<Record<string, number>>({});
 
 	/**
-	 * 絞り込みに使う検索語。入力のたびに 299 行を絞り直すと、日本語入力の変換中に引っかかることがあるので、
+	 * 絞り込みに使う検索語。入力のたびに全曲を絞り直すと、日本語入力の変換中に引っかかることがあるので、
 	 * 打ち終わってから SEARCH_DEBOUNCE_MS 後に当てる(消した時はすぐ)
 	 */
 	const SEARCH_DEBOUNCE_MS = 120;
@@ -201,6 +208,84 @@
 	/** 選んでいるタグ(畳んでいる時に、外せる印として見せる) */
 	const picked = $derived(Object.entries(selected).filter(([, v]) => v));
 	const pickedCount = $derived(picked.length + (aiFilter !== 'all' ? 1 : 0));
+
+	// --- 一覧を少しずつ描く ---
+	// 全曲(2,000 曲超)を一度に描くと重いので、visible の先頭 LIST_STEP 曲だけを描き、下の目印が画面に
+	// 近づいたら(またはボタンで)足す。描くのは行だけで、件数・行の番号・再生の並び(queue)は visible の全件のまま。
+	// 足した数は「どの条件の時の数か」と一緒に持ち、条件が変わったら(鍵が違えば)LIST_STEP に戻す。
+	// $effect で戻すと、一度大きい数のまま描いてから減らすことになるので、$derived で決める
+	const currentListKey = $derived(listKey(filter, sort));
+	let listWindow = $state<ListWindow | null>(null);
+	const rendered = $derived(rowsToRender(visible.length, listWindow, currentListKey));
+	const rows = $derived(visible.slice(0, rendered));
+	const restCount = $derived(visible.length - rendered);
+	$effect.pre(() => {
+		// 条件が変わったら、足した数を捨てる(描く数は上の $derived ですでに LIST_STEP になっている。
+		// ここで捨てないと、条件を元に戻した時に前の数がよみがえる)
+		const next = syncListWindow(listWindow, currentListKey);
+		if (next !== listWindow) listWindow = next;
+	});
+	/** 一覧の下の目印(画面に近づいたら足す) */
+	let moreEl = $state<HTMLElement | null>(null);
+	let listEl = $state<HTMLElement | null>(null);
+	/** 目印が画面の下 1,000px 手前の範囲に入っているか(IntersectionObserver が知らせる) */
+	let nearEnd = $state(false);
+	/** 目印の中のボタンにフォーカスが出入りした(下の自動で足す処理を見直すきっかけ。本当に乗っているかは都度確かめる) */
+	let moreFocusTick = $state(0);
+
+	function showMore() {
+		if (rendered >= visible.length) return;
+		listWindow = { key: currentListKey, count: moreRows(rendered, visible.length) };
+	}
+	/** ボタンで足した時。キーボードで押した時は、新しく出た最初の行の曲名へ移る(ボタンが下へ動いて見失わないように) */
+	async function onMoreClick(e: MouseEvent) {
+		const first = rendered;
+		const byKeyboard = e.detail === 0;
+		showMore();
+		if (!byKeyboard) return;
+		await tick();
+		listEl?.querySelectorAll<HTMLElement>('[data-row-main]')[first]?.focus();
+	}
+	/**
+	 * キーボードでボタンに乗っているか。乗っている間は自動で足さない(Shift+Tab で後ろから戻った時に、
+	 * ボタンが画面に出る → 自動で 100 曲足す → ボタンが画面の外へ飛び、押すと自動で出た 100 曲を飛ばす、を防ぐ)。
+	 * マウスで押した後もフォーカスはボタンに残るが、その時は :focus-visible にならないので自動で足すのは止めない
+	 */
+	function keyboardOnMore(): boolean {
+		const a = typeof document === 'undefined' ? null : document.activeElement;
+		if (!moreEl || !a || !moreEl.contains(a)) return false;
+		try {
+			return a.matches(':focus-visible');
+		} catch {
+			return true;
+		}
+	}
+	$effect(() => {
+		// rendered が変わるたびに見張り直す。足した後も目印が画面の近くに残っている時(背の高い画面・速いスクロール)は、
+		// observe し直した時の最初の知らせで、もう一度足せる。見張り直す時は「近い」を消しておく
+		// (古い知らせのまま、下の処理がもう一度足さないように)
+		void rendered;
+		const el = moreEl;
+		nearEnd = false;
+		if (!el || typeof IntersectionObserver === 'undefined') return;
+		const io = new IntersectionObserver(
+			(entries) => {
+				nearEnd = entries[entries.length - 1].isIntersecting;
+			},
+			{ rootMargin: '0px 0px 1000px 0px' }
+		);
+		io.observe(el);
+		return () => io.disconnect();
+	});
+	$effect(() => {
+		// 目印が近づいた・ボタンからフォーカスが外れた時に、自動で足す。足すのは AUTO_MORE_LIMIT 曲まで
+		// (その先はボタン。End キーでフッターに着けるように)。rendered 等は見張らない(足した後は上の見張り直しの知らせを待つ)
+		void moreFocusTick;
+		if (!nearEnd) return;
+		untrack(() => {
+			if (canAutoMore(rendered, visible.length) && !keyboardOnMore()) showMore();
+		});
+	});
 
 	function setSort(next: SortKey) {
 		if (next === 'stars') sortCounts = Object.fromEntries(tracks.map((t) => [t.id, starCount(t.id)]));
@@ -649,15 +734,23 @@
 				<span class="text-center">{starsEnabled ? 'スター' : ''}</span>
 				<span></span>
 			</div>
-			<ol class="list">
-				{#each visible as t, i (t.id)}
+			<!-- 描くのは先頭 rendered 曲だけ(番号 i + 1 は visible の通し番号のまま) -->
+			<ol class="list" bind:this={listEl}>
+				{#each rows as t, i (t.id)}
 					{@const current = player.currentId === t.id}
 					{@const sounding = current && player.playing}
 					{@const len = fmtSec(lengthOf(t))}
 					{@const tags = mainTags(t)}
 					<!-- 行のどこを押しても再生(キーボードでは曲名のボタンで同じことができる) -->
 					<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-					<li class="row item" class:current onclick={(e) => onRowClick(e, t)}>
+					<!-- 描いているのは一部なので、全体の何曲目かを読み上げに伝える(リストが「100 項目」と読まれ、件数と食い違わないように) -->
+					<li
+						class="row item"
+						class:current
+						aria-setsize={visible.length}
+						aria-posinset={i + 1}
+						onclick={(e) => onRowClick(e, t)}
+					>
 						<!-- 先頭の再生は、曲名のボタンと同じ役目なので Tab では止めない(キーボードは曲名のボタンで再生する) -->
 						<button
 							type="button"
@@ -727,6 +820,26 @@
 					</li>
 				{/each}
 			</ol>
+			{#if restCount > 0}
+				<!--
+					目印。ここが画面の下 1,000px 手前まで来たら足す(AUTO_MORE_LIMIT 曲まで)。その先・足せない環境・待てない人のためにボタンも置く。
+					ボタンは JavaScript が動いてから出す(動かない時は押しても何も起きないため、代わりに案内の文を出す)
+				-->
+				<div
+					bind:this={moreEl}
+					class="flex justify-center pt-4"
+					onfocusin={() => moreFocusTick++}
+					onfocusout={() => moreFocusTick++}
+				>
+					{#if ready}
+						<button type="button" class="btn preset-tonal" onclick={onMoreClick}>
+							さらに {Math.min(LIST_STEP, restCount)} 曲を表示(残り {restCount} 曲)
+						</button>
+					{:else}
+						<p class="text-sm text-surface-400">ここまで {rendered} 曲を表示しています。続きは JavaScript を有効にするとご覧になれます。</p>
+					{/if}
+				</div>
+			{/if}
 		{/if}
 	</section>
 </div>
@@ -737,7 +850,7 @@
 		<div>
 			<h2 class="text-xl font-bold sm:text-2xl">番組づくりは Humming Studio で</h2>
 			<p class="mt-3 text-sm text-surface-300 sm:text-base">
-				収録から文字起こし・編集・配信まで、これ一台で。文字を消すだけのブロック編集で、話した言葉がそのまま番組になります。BGM広場の曲は、アプリの中からも選べます。
+				収録から文字起こし・編集・配信まで、これ一台で。文字を消すだけのブロック編集で、話した言葉がそのまま番組になります。App Store で正式公開中です。
 			</p>
 			<div class="mt-5 flex flex-wrap gap-3">
 				<a href={STORE} class="btn preset-filled-primary-500">App Store で入手</a>
@@ -916,7 +1029,10 @@
 		min-height: 3.5rem;
 		border-radius: 0.5rem;
 		cursor: pointer;
-		/* 299 曲でも軽く: 画面の外の行は描画を後回しにする */
+		/*
+		 * 描いた行(最大で全曲)の中でも、画面の外の行は描画を後回しにする。行の「…」の板は行の外
+		 * (position: fixed で body 側)に出しているので、これで切れることはない
+		 */
 		content-visibility: auto;
 		contain-intrinsic-size: auto 3.5rem;
 	}

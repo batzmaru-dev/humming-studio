@@ -3,6 +3,7 @@
 // (vitest は svelte のコンパイラを通さないので、$state をただの関数として置く)。
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { BgmTrack } from '$lib/bgm';
+import { rowsToRender } from '$lib/bgmPlayer';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -150,6 +151,32 @@ describe('BgmPlayer', () => {
 		expect(p.playing).toBe(false);
 		expect(p.currentId).toBe(B.id);
 		expect(calls).toHaveLength(1);
+	});
+
+	test('一覧で描いていない曲(101 曲目以降)へも、次の曲・曲の終わりで進む(並びは描いている行ではなく全件)', async () => {
+		// /bgm は一覧の先頭 LIST_STEP 曲だけを描くが、queue には絞り込み後の全件を渡す
+		const many = Array.from({ length: 150 }, (_, i) => track(`trk_${String(i + 1).padStart(3, '0')}`));
+		const byId = new Map(many.map((t) => [t.id, t]));
+		const rendered = many.slice(0, rowsToRender(many.length, null, 'k'));
+		const p = new mod.BgmPlayer({
+			track: (id) => byId.get(id),
+			queue: () => many.map((t) => t.id),
+			order: () => many.map((t) => t.id),
+			siteName: 'test'
+		});
+		await p.play(rendered[rendered.length - 1]);
+		await settle();
+		expect(p.currentId).toBe('trk_100');
+		p.next();
+		await tick(400);
+		await settle();
+		expect(p.currentId).toBe('trk_101');
+		expect(rendered.some((t) => t.id === p.currentId)).toBe(false);
+		expect(p.track?.title).toBe('trk_101');
+		FakeAudio.last!.finish();
+		await settle();
+		expect(p.currentId).toBe('trk_102');
+		expect(FakeAudio.last!.src).toContain('/trk_102/');
 	});
 
 	test('曲の終わりで次の曲へ(待ちなし)', async () => {
