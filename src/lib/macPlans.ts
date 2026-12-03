@@ -41,7 +41,7 @@ export const MAC_PLANS: MacPlan[] = [
 		features: [
 			'Unlock の機能をすべて含む',
 			'クラウド文字起こし(月 360 分)',
-			'AI によるカット候補・トピック抽出・企画支援、生放送の予約'
+			'AI によるカット候補・トピック抽出・企画支援'
 		],
 		checkoutUrl: 'https://buy.stripe.com/3cI7sKeMXfXE6R58WVeZ201'
 	}
