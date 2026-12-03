@@ -1,11 +1,31 @@
 <script lang="ts">
 	import { reveal, stagger, parallax, stickyCTA } from '$lib/motion';
 	import { bd } from '$lib/budoux';
+	import { onMount } from 'svelte';
+	import { fetchLatestNews } from '$lib/latestNews';
 
 	// トップページ = Humming Studio ランディング(ライト/森のエディトリアル)。
 	// 共通レイアウトのダークなヘッダー/フッターはトップでは非表示(+layout.svelte)。
 
 	let { data } = $props();
+
+	// 「最新情報」はビルド時の焼き込みを出しておき、表示後に最新を引いて変わっていれば差し替える
+	// (Notion で公開・取り下げしてから再デプロイなしで数分で出る)。取れなければ焼き込みのまま。
+	// svelte-ignore state_referenced_locally
+	let news = $state(data.news);
+	// 差し替えたら一覧を作り直し、登場の動き(use:stagger)を新しい項目にもかけ直す
+	let newsVersion = $state(0);
+	onMount(() => {
+		let alive = true;
+		fetchLatestNews(news).then((next) => {
+			if (!alive || !next) return;
+			news = next;
+			newsVersion += 1;
+		});
+		return () => {
+			alive = false;
+		};
+	});
 
 	function formatNewsDate(iso: string) {
 		if (!iso) return '';
@@ -175,20 +195,22 @@
 		</div>
 	</header>
 
-	{#if data.news.length > 0}
+	{#if news.length > 0}
 	<section class="hs-section hs-news hs-news-top">
 		<div class="hs-wrap">
 			<div class="hs-sec-head" use:reveal>
 				<h2>{bd('最新情報')}</h2>
 			</div>
-			<div class="hs-news-list" use:stagger>
-				{#each data.news as item (item.id)}
-					<a href="/news/{item.slug}" class="hs-news-item">
-						<span class="hs-news-date">{formatNewsDate(item.date)}</span>
-						<span class="hs-news-title">{item.title}</span>
-					</a>
-				{/each}
-			</div>
+			{#key newsVersion}
+				<div class="hs-news-list" use:stagger>
+					{#each news as item (item.id)}
+						<a href="/news/{item.slug}" class="hs-news-item">
+							<span class="hs-news-date">{formatNewsDate(item.date)}</span>
+							<span class="hs-news-title">{item.title}</span>
+						</a>
+					{/each}
+				</div>
+			{/key}
 			<a href="/news" class="hs-news-more">お知らせ一覧を見る →</a>
 		</div>
 	</section>

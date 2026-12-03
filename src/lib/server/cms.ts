@@ -4,8 +4,9 @@ import { env } from '$env/dynamic/private';
 // Products プロパティに「Humming Studio」タグが付いた記事だけを抽出して「最新情報」として表示する。
 // 実装はツナギビトHP側の lib/cms.ts の移植(Notion REST APIを直接叩くだけで、SDK依存なし)。
 
-const NOTION_API_KEY = env.NOTION_API_KEY;
-const NOTION_BLOG_DATABASE_ID = env.NOTION_BLOG_DATABASE_ID;
+// 鍵は呼ぶたびに読む(テストで差し替えられるように。本番の値は起動中に変わらないので挙動は同じ)。
+const notionKey = () => env.NOTION_API_KEY;
+const blogDatabaseId = () => env.NOTION_BLOG_DATABASE_ID;
 const PRODUCT_TAG = 'Humming Studio';
 
 interface RichText {
@@ -67,7 +68,7 @@ function notionFetch(path: string, options: RequestInit = {}) {
 	return fetch(`https://api.notion.com/v1/${path}`, {
 		...options,
 		headers: {
-			Authorization: `Bearer ${NOTION_API_KEY}`,
+			Authorization: `Bearer ${notionKey()}`,
 			'Notion-Version': '2022-06-28',
 			'Content-Type': 'application/json',
 			...(options.headers ?? {})
@@ -193,11 +194,29 @@ function toDashedUuid(hex32: string): string {
 	return hex32.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 }
 
-/** Humming Studio タグ付きの公開済み記事を新しい順に返す */
-export async function getNews(limit = 20): Promise<NewsItem[]> {
-	if (!NOTION_API_KEY || !NOTION_BLOG_DATABASE_ID) return [];
+/** お知らせを取れなかった(鍵が無い・Notion が失敗した・時間切れ)。空の一覧とは区別する */
+export class NewsUnavailableError extends Error {
+	constructor(
+		readonly reason: 'unconfigured' | 'upstream',
+		message: string
+	) {
+		super(message);
+		this.name = 'NewsUnavailableError';
+	}
+}
+
+/**
+ * Humming Studio タグ付きの公開済み記事を新しい順に返す。失敗したら NewsUnavailableError を投げる
+ * (「記事が 0 件」と「取れなかった」を呼び手が区別できるように)。timeoutMs を渡すとその時間で打ち切る。
+ */
+export async function fetchNews(limit = 20, opts: { timeoutMs?: number } = {}): Promise<NewsItem[]> {
+	const databaseId = blogDatabaseId();
+	if (!notionKey() || !databaseId) {
+		throw new NewsUnavailableError('unconfigured', 'NOTION_API_KEY / NOTION_BLOG_DATABASE_ID が未設定');
+	}
+	let res: Response;
 	try {
-		const res = await notionFetch(`databases/${NOTION_BLOG_DATABASE_ID}/query`, {
+		res = await notionFetch(`databases/${databaseId}/query`, {
 			method: 'POST',
 			body: JSON.stringify({
 				filter: {
@@ -208,25 +227,42 @@ export async function getNews(limit = 20): Promise<NewsItem[]> {
 				},
 				sorts: [{ property: 'PublishedAt', direction: 'descending' }],
 				page_size: limit
-			})
+			}),
+			...(opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {})
 		});
-		if (!res.ok) return [];
+	} catch (e) {
+		throw new NewsUnavailableError('upstream', `Notion に届かなかった: ${(e as Error)?.name ?? 'Error'}`);
+	}
+	if (!res.ok) throw new NewsUnavailableError('upstream', `Notion が ${res.status} を返した`);
+	try {
 		const data = (await res.json()) as { results: NotionPage[] };
 		return data.results.map((p) => pageToNewsItem(p));
+	} catch (e) {
+		throw new NewsUnavailableError('upstream', `Notion の応答を読めなかった: ${(e as Error)?.name ?? 'Error'}`);
+	}
+}
+
+/** getNews の打ち切り時間。Notion が応答しない時に、ビルド(トップページの焼き込み)や /news の表示が待ち続けないように */
+const GET_NEWS_TIMEOUT_MS = 10_000;
+
+/** Humming Studio タグ付きの公開済み記事を新しい順に返す(失敗・時間切れなら空の一覧。/news とビルド時のトップページ用) */
+export async function getNews(limit = 20): Promise<NewsItem[]> {
+	try {
+		return await fetchNews(limit, { timeoutMs: GET_NEWS_TIMEOUT_MS });
 	} catch {
 		return [];
 	}
 }
 
 export async function getNewsBySlug(idOrSlug: string): Promise<NewsItem | null> {
-	if (!NOTION_API_KEY) return null;
+	if (!notionKey()) return null;
 
 	let pageId: string | null = null;
 	if (isPageIdLike(idOrSlug)) {
 		pageId = idOrSlug.includes('-') ? idOrSlug : toDashedUuid(idOrSlug);
-	} else if (NOTION_BLOG_DATABASE_ID) {
+	} else if (blogDatabaseId()) {
 		try {
-			const queryRes = await notionFetch(`databases/${NOTION_BLOG_DATABASE_ID}/query`, {
+			const queryRes = await notionFetch(`databases/${blogDatabaseId()}/query`, {
 				method: 'POST',
 				body: JSON.stringify({
 					filter: {
