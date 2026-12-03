@@ -482,7 +482,7 @@
 					<a href="#essence">考え方</a>
 					<a href="#screens">実際の画面</a>
 					<a href="/features">機能</a>
-					<a href="/bgm">無料 BGM</a>
+					<a href="/bgm">BGM広場</a>
 					<a href="/terms">利用規約</a>
 					<a href="/privacy">プライバシー</a>
 					<a href="/takedown">削除対応</a>

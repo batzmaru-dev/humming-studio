@@ -5,7 +5,9 @@ import { env } from '$env/dynamic/private';
 import {
 	BGM_DOWNLOAD_LIMITS,
 	BGM_IPV6_PREFIX48_FACTOR,
+	BGM_IPV6_PREFIX48_FACTOR_BY_KIND,
 	BgmRateLimitUnavailable,
+	normalizeIpForStar,
 	ipv6Prefix48,
 	rateKeysFor,
 	consumeBgmDownload,
@@ -109,6 +111,27 @@ describe('IPv6 の /48', () => {
 		expect(v6.map((k) => k.factor)).toEqual([1, BGM_IPV6_PREFIX48_FACTOR]);
 		expect(ipv6Prefix48('2001:DB8:1:2::1')).toBe('2001:db8:1::/48');
 		expect(ipv6Prefix48('203.0.113.7')).toBeNull();
+	});
+});
+
+describe('IPv6 の /48(種類ごとの倍数)と、スターの回線の単位', () => {
+	test('mp3 の /48 は /64 の 2 倍まで(全 1,495 本を 1 時間あまりで取れないように)。wav・スターは 4 倍のまま', async () => {
+		expect(BGM_IPV6_PREFIX48_FACTOR_BY_KIND).toEqual({ mp3: 2, wav: 4, star: 4 });
+		expect(rateKeysFor(SECRET, { ip: '2001:db8:1:2::1' }, 'mp3').map((k) => k.factor)).toEqual([1, 2]);
+		const perHour = BGM_DOWNLOAD_LIMITS.mp3.perHour;
+		const total = perHour * 2;
+		for (let i = 0; i < total; i++) {
+			const r = await limitBgmDownload({ ip: `2001:db8:1:${(Math.floor(i / perHour) + 0x10).toString(16)}::1` }, 'mp3', NOW);
+			expect(r.allowed).toBe(true);
+		}
+		expect((await limitBgmDownload({ ip: '2001:db8:1:ff::1' }, 'mp3', NOW)).allowed).toBe(false);
+	});
+
+	test('スターの「1 人」は IPv4 はそのまま、IPv6 は /56', () => {
+		expect(normalizeIpForStar('203.0.113.7')).toBe('203.0.113.7');
+		expect(normalizeIpForStar('::ffff:203.0.113.7')).toBe('203.0.113.7');
+		expect(normalizeIpForStar('2001:db8:1:2::1')).toBe(normalizeIpForStar('2001:db8:1:ff:abcd::9'));
+		expect(normalizeIpForStar('2001:db8:1:2::1')).not.toBe(normalizeIpForStar('2001:db8:1:100::1'));
 	});
 });
 

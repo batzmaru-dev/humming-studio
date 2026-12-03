@@ -23,8 +23,23 @@ export const BGM_MESSAGES = {
 	limitedDay:
 		'試聴とダウンロードの回数が、1 日あたりの上限に達しました。明日(日本時間の 0 時以降)にもう一度お試しください。',
 	unconfigured: BGM_UNCONFIGURED_MESSAGE,
-	unavailable: 'BGM カタログにつながりませんでした。しばらくしてから、もう一度お試しください。'
+	unavailable: 'BGM の配信元につながりませんでした。しばらくしてから、もう一度お試しください。'
 } as const;
+
+/** BGM広場のスター(POST /bgm/star)の失敗の案内 */
+export const STAR_MESSAGES = {
+	forbidden: 'スターは BGM広場のページから付けてください。',
+	notFound: 'この曲は BGM広場にありません。配布を終えた可能性があります。',
+	unavailable: 'いまはスターを付けられません。しばらくしてから、もう一度お試しください。',
+	// 回数制限(試聴・ダウンロードとは別に数えている。試聴・ダウンロードの文を返すと、止められたように読めるため)
+	limitedHour: 'スターの操作が多すぎます。しばらく時間をおいてから、もう一度お試しください。',
+	limitedDay: 'スターの操作が、1 日あたりの上限に達しました。明日(日本時間の 0 時以降)にもう一度お試しください。'
+} as const;
+
+/** スターの口の 429。文だけをスターの物にする(code・Retry-After は rateLimited と同じ) */
+export function starRateLimited(r: BgmRateResult): BgmFailure {
+	return { ...rateLimited(r), message: r.scope === 'day' ? STAR_MESSAGES.limitedDay : STAR_MESSAGES.limitedHour };
+}
 
 /** ?track=&cue=&fmt= を確かめる。正しくなければ null */
 export function parseFileQuery(url: URL): { track: string; cue: BgmCue; fmt: BgmFormat } | null {

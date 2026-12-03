@@ -1,6 +1,7 @@
 import { json } from '@sveltejs/kit';
 import { bgmConfigured, getBgmFileLink } from '$lib/server/bgmCatalog';
 import { limitBgmDownload } from '$lib/server/bgmRateLimit';
+import { refreshBgmStarCountsIfStale } from '$lib/server/bgmStars';
 import {
 	BAD_REQUEST,
 	BGM_MESSAGES,
@@ -58,6 +59,8 @@ export async function GET({
 	try {
 		const limit = await limitBgmDownload({ ip: clientAddress(getClientAddress) }, q.fmt);
 		if (!limit.allowed) return fail(rateLimited(limit));
+		// 回数制限で DB が起きているので、ページのスターの数が古ければ相乗りで読み直す(待たない・失敗しても無視)
+		void refreshBgmStarCountsIfStale();
 		link = await getBgmFileLink(q.track, q.cue, q.fmt);
 	} catch (e) {
 		const f = failureFromError(e);
@@ -74,7 +77,7 @@ export async function GET({
 }
 
 const CROSS_SITE_MESSAGE =
-	'他のサイトからは、この BGM を直接読み込めません。Humming Studio の BGM カタログのページから試聴・ダウンロードしてください。';
+	'他のサイトからは、この BGM を直接読み込めません。Humming Studio の BGM広場のページから試聴・ダウンロードしてください。';
 
 /** getClientAddress が投げる・空を返す環境では空文字にする(limitBgmDownload が「数えられない」= 503 にする) */
 function clientAddress(get: () => string): string {
@@ -97,11 +100,11 @@ function errorPage(f: PageFailure): Response {
 		f.code === 'rate_limited'
 			? '少し時間をおいてください'
 			: f.code === 'forbidden'
-				? 'BGM カタログのページからお使いください'
+				? 'BGM広場のページからお使いください'
 				: f.code === 'bgm_unavailable'
 					? f.message === BGM_MESSAGES.unconfigured
-						? 'BGM カタログは準備中です'
-						: 'BGM カタログにつながりませんでした'
+						? 'BGM広場は準備中です'
+						: 'BGM広場につながりませんでした'
 					: f.code === 'bad_request'
 						? '曲またはファイルの指定が正しくありません'
 						: 'ファイルが見つかりません';
@@ -115,7 +118,7 @@ main{max-width:520px;width:100%;border:1px solid oklch(32% 0.03 165deg);border-r
 h1{margin:0 0 12px;font-size:20px;color:oklch(79% 0.13 156deg)}p{margin:0 0 20px;line-height:1.8;color:oklch(85% 0.02 160deg)}
 a{display:inline-block;border-radius:12px;background:oklch(64% 0.15 156deg);color:oklch(25% 0.05 161deg);font-weight:700;padding:10px 18px;text-decoration:none}
 </style></head>
-<body><main><h1>${esc(title)}</h1><p>${esc(f.message)}</p><a href="/bgm">BGM カタログに戻る</a></main></body></html>`;
+<body><main><h1>${esc(title)}</h1><p>${esc(f.message)}</p><a href="/bgm">BGM広場に戻る</a></main></body></html>`;
 	const headers: Record<string, string> = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' };
 	if (f.retryAfterSec) headers['retry-after'] = String(f.retryAfterSec);
 	return new Response(html, { status: f.status, headers });

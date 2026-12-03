@@ -10,17 +10,17 @@
 </script>
 
 <svelte:head>
-	<title>BGM カタログ - Humming Studio</title>
+	<title>BGM広場 - Humming Studio</title>
 	<meta name="robots" content="noindex" />
 </svelte:head>
 
 <section class="mx-auto max-w-2xl px-6 py-20 text-center">
-	<span class="badge preset-outlined-primary-500 mb-5">BGM カタログ</span>
+	<span class="badge preset-outlined-primary-500 mb-5">BGM広場</span>
 	<h1 class="text-2xl font-bold sm:text-3xl">
 		{preparing
-			? 'BGM カタログは準備中です'
+			? 'BGM広場は準備中です'
 			: unavailable
-				? 'BGM カタログにつながりませんでした'
+				? 'BGM広場につながりませんでした'
 				: 'ページを表示できませんでした'}
 	</h1>
 	<p class="mx-auto mt-4 max-w-xl text-surface-300">

@@ -25,13 +25,31 @@ import type { BgmFormat } from './bgmCatalog';
  * 上限(1 か所にまとめる)。数えるのは「期限つき URL を発行した回数」= 試聴 1 回・ダウンロード 1 回ごとに 1。
  * 上限を超えた後の呼び出しも数える(叩き続ける相手は窓が切り替わるまで止まったまま)。
  *
+ * 2026-12-03 見直し(BGM広場を「音楽アプリのように続けて聴く」形にしたため):
+ *   mp3 は 1 時間 120 回・1 日 400 回 → 1 時間 300 回・1 日 600 回。wav は据え置き(緩めない)。
+ *
  * 根拠:
- * - ふつうの使い方は「数十曲を試聴して数曲を落とす」。1 時間に 50 曲を試聴し 10 本落としても 60 回で、
- *   mp3 の 120 回/時はその倍の余裕。同じ回線(家族・職場の NAT)で 2 人が同時に選んでも当たらない
- * - wav は 1 本が mp3 の 5〜10 倍の大きさで、試聴には使わない(試聴は mp3)。番組に使う数曲 × 5 種でも
- *   1 時間に 30 本あれば足りる
- * - 機械的な一括取得: カタログ全体は 299 曲 × 5 種 = 1,495 本(形式ごと)。日の上限で、mp3 は全部で
- *   4 日以上、wav は 15 日以上かかる。時の上限で、短時間にまとめて抜くこともできない
+ * - 続けて聴く使い方では、曲が終わるたび・「次へ」を押すたびに 1 回ずつ数える。
+ *   ページは同じ曲・同じ場面の URL を期限(15 分)のうちは取り直さず、「次へ」を続けて押した時は
+ *   止まってから(0.3 秒)だけ URL をもらう。なので数が増えるのは「実際に鳴らした曲・場面」の数だけ
+ * - mp3 の 300 回/時: 全 299 曲を 1 時間で頭から順に送り続けても当たらない(1 曲 12 秒ずつ送り続ける計算)。
+ *   ふつうに聴く人は 1 時間に 20〜40 曲、場面を切り替えながら選ぶ人でも 100 回前後。
+ *   同じ回線(家族・職場の NAT)で 2〜3 人が同時に聴いても当たらない
+ * - mp3 の 600 回/日: 全曲を 1 日に 2 周できる。mp3 の全ファイル(299 曲 × 5 場面 = 1,495 本)を 1 つの回線で抜く速さは
+ *   次のとおり(2026-12-03 のレビューで数え直した。窓の境目と IPv6 の /48 を含めた、いちばん速い場合):
+ *   - IPv4 1 本: 時の上限 300 本で、日の窓(日本時間 0 時で切り替え)の前後 2 時間ずつ = 4 時間で 600 + 600 = 1,200 本が通る。
+ *     残り 295 本は次の日の窓。全部で暦の 3 日・実時間で約 25 時間
+ *   - IPv6 の /48(家庭でも割り当てられることがある): /64 を 5 つ以上使い分けると /48 の枠まで通る。
+ *     /48 の枠は mp3 だけ /64 の 2 倍(BGM_IPV6_PREFIX48_FACTOR_BY_KIND)= 1 時間 600 本・1 日 1,200 本。
+ *     日の窓の境目をまたぐと 4 時間で 2,400 本まで通るので、1,495 本は 0 時をまたいで約 2.5 時間で取れる
+ *     (前は /48 が 1 時間 1,200 本で約 1.3 時間)。境目をまたがなければ 1 日 1,200 本で、暦の 2 日かかる
+ *   → この上限は「1 回線から一晩でまとめて抜かれるのを、数時間〜1 日単位に遅らせる」もので、
+ *     止めるものではない。止めるにはポータル側の転送量の上限が要る(下の「限界」)
+ * - wav(30 回/時・100 回/日)は据え置き。1 本が mp3 の 5〜10 倍の大きさで、試聴には使わない(試聴は mp3)。
+ *   番組に使う数曲 × 5 場面でも 1 時間に 30 本あれば足りる。全 1,495 本を抜くには IPv4 1 本で 15 日、
+ *   IPv6 の /48(1 日 400 本)で約 4 日かかる(/48 の倍数は 4 のまま。前からの数字)
+ * - スター(star)は「付ける・外す」の操作の回数。1 時間 60 回・1 日 300 回(気に入った曲に付けて回る人でも
+ *   当たらず、スクリプトで付けたり外したりを繰り返して DB を叩き続けることはできない数)
  * - 数字を変える時はここだけを変える(ページの文言は数字を書かない)
  *
  * 限界(わかっていて受け入れているもの):
@@ -39,20 +57,44 @@ import type { BgmFormat } from './bgmCatalog';
  *   期限内なら何度でも・どの端末からでも取れる。なので、この上限は S3 の転送量(費用)の上限としては働かない。
  *   期限を縮める・CloudFront の署名つき URL と転送量の上限を付ける、はポータル側の仕事(2026-12-03 時点で未依頼)
  * - 窓は固定(時は UTC の毎正時、日は日本時間の 0 時で切り替え)。窓の境目をまたぐと、短い間に上限の 2 倍まで通る
- *   (例: 0:59 に 120 回 + 1:00 に 120 回)。いまの数字なら実害は小さいので、スライディング窓にはしていない
+ *   (例: 0:59 に 300 回 + 1:00 に 300 回)。いまの数字なら実害は小さいので、スライディング窓にはしていない
+ * - IP を何本も持つ相手(IPv6 の別の /48・多数の回線)は止められない。止められるのは「1 つの回線からの一括取得」
  */
 export const BGM_DOWNLOAD_LIMITS: Record<BgmFormat, { perHour: number; perDay: number }> = {
-	mp3: { perHour: 120, perDay: 400 },
+	mp3: { perHour: 300, perDay: 600 },
 	wav: { perHour: 30, perDay: 100 }
 };
 
+/** スターを付ける・外す操作の上限(根拠は BGM_DOWNLOAD_LIMITS のコメント) */
+export const BGM_STAR_LIMITS = { perHour: 60, perDay: 300 };
+
+/** 数える種類。ファイルは形式ごと、スターは操作ごとに、別々の窓で数える(同じ表 bgm_download_counts の bucket で分ける) */
+export type BgmLimitKind = BgmFormat | 'star';
+
+const LIMITS: Record<BgmLimitKind, { perHour: number; perDay: number }> = {
+	...BGM_DOWNLOAD_LIMITS,
+	star: BGM_STAR_LIMITS
+};
+
 /**
- * IPv6 は /64 の枠に加えて、/48 でもう 1 本数える。/48 の上限は /64 の上限のこの倍数。
+ * IPv6 は /64 の枠に加えて、/48 でもう 1 本数える。/48 の上限は /64 の上限のこの倍数(種類ごとの値は
+ * BGM_IPV6_PREFIX48_FACTOR_BY_KIND。これは種類を指定しない時の既定)。
  * 家庭の回線でも /56(/64 が 256 個)・/48 が割り当てられることがあり、/64 を変えながら叩くと
  * /64 だけの枠では 1 回線で何百倍も通ってしまうため。倍数を 1 にしないのは、
  * 大学や会社のように 1 つの /48 を大勢で使う所で、ふつうの利用者が巻き添えにならないようにするため。
  */
 export const BGM_IPV6_PREFIX48_FACTOR = 4;
+
+/**
+ * 種類ごとの /48 の倍数。mp3 は 1 時間の上限そのものを 300 に上げたので、/48 まで 4 倍にすると
+ * 1 回線(/48)から 1 時間 1,200 本 = 全 1,495 本を 1 時間あまりで取れてしまう。mp3 だけ 2 倍にとどめる
+ * (/48 で 1 時間 600 本・1 日 1,200 本。1 つの /48 を大勢で使う所でも、20〜30 人が同時に聴く程度なら当たらない)
+ */
+export const BGM_IPV6_PREFIX48_FACTOR_BY_KIND: Record<BgmLimitKind, number> = {
+	mp3: 2,
+	wav: BGM_IPV6_PREFIX48_FACTOR,
+	star: BGM_IPV6_PREFIX48_FACTOR
+};
 
 /** 古い行を消す確率(1 回の呼び出しあたり)。毎回 DELETE を流すと DB の仕事が倍になるため、ときどきにする */
 export const CLEANUP_PROBABILITY = 0.02;
@@ -136,6 +178,18 @@ export function normalizeIp(raw: string): string {
 	return `other:${ip.slice(0, 80)}`;
 }
 
+/**
+ * スターの「1 人」に使う単位。IPv4 はそのまま、IPv6 は /56(家庭の回線 1 本に割り当てられる大きさの目安)。
+ * /64 にすると、/56・/48 を持つ家庭の回線から /64 を変えるだけで 1 曲に何百も付けられてしまうため
+ */
+export function normalizeIpForStar(raw: string): string {
+	const ip = cleanIp(raw);
+	if (isIP(ip.split('%')[0]) === 4) return ip;
+	const nums = isIP(ip.split('%')[0]) === 6 ? expandIpv6(ip) : null;
+	if (nums) return `${[nums[0], nums[1], nums[2], nums[3] & 0xff00].map((n) => n.toString(16)).join(':')}::/56`;
+	return normalizeIp(raw);
+}
+
 /** IPv6 の /48(IPv4 や形の分からない値は null) */
 export function ipv6Prefix48(raw: string): string | null {
 	const p = ipv6Prefix(cleanIp(raw), 3);
@@ -155,13 +209,13 @@ export interface BgmRateKey {
 }
 
 /** 1 回の呼び出しで数える鍵の一覧。IPv6 は /64 と /48 の 2 本、それ以外は 1 本 */
-export function rateKeysFor(secret: string, identity: BgmRateIdentity): BgmRateKey[] {
+export function rateKeysFor(secret: string, identity: BgmRateIdentity, kind?: BgmLimitKind): BgmRateKey[] {
 	const keys: BgmRateKey[] = [{ hash: hashIdentity(secret, identity), factor: 1 }];
 	if ('ip' in identity) {
 		const p48 = ipv6Prefix48(identity.ip);
 		if (p48) {
 			const hash = createHmac('sha256', secret).update(`bgm-download-limit\0ip48\0${p48}`).digest('hex').slice(0, 32);
-			keys.push({ hash, factor: BGM_IPV6_PREFIX48_FACTOR });
+			keys.push({ hash, factor: kind ? BGM_IPV6_PREFIX48_FACTOR_BY_KIND[kind] : BGM_IPV6_PREFIX48_FACTOR });
 		}
 	}
 	return keys;
@@ -173,7 +227,7 @@ const HOUR = 60 * 60 * 1000;
 const JST = 9 * HOUR;
 
 /** 時の窓(UTC の毎正時で切り替え)と日の窓(日本時間の 0 時で切り替え) */
-export function windowsFor(fmt: BgmFormat, now: Date) {
+export function windowsFor(fmt: BgmLimitKind, now: Date) {
 	const t = now.getTime();
 	const hourStart = Math.floor(t / HOUR) * HOUR;
 	const hourEnd = hourStart + HOUR;
@@ -188,8 +242,8 @@ export function windowsFor(fmt: BgmFormat, now: Date) {
 type Counted = { factor: number; hour: number; day: number };
 
 /** 鍵ごとの数を上限(× factor)と比べる。どれか 1 本でも超えていれば止める。日の窓を先に見る */
-function judge(fmt: BgmFormat, counted: Counted[], w: ReturnType<typeof windowsFor>, now: Date): BgmRateResult {
-	const limit = BGM_DOWNLOAD_LIMITS[fmt];
+function judge(fmt: BgmLimitKind, counted: Counted[], w: ReturnType<typeof windowsFor>, now: Date): BgmRateResult {
+	const limit = LIMITS[fmt];
 	const t = now.getTime();
 	if (counted.some((c) => c.day > limit.perDay * c.factor)) {
 		return { allowed: false, scope: 'day', retryAfterSec: Math.max(1, Math.ceil((w.day.end - t) / 1000)) };
@@ -206,7 +260,7 @@ const asKeys = (keys: string | BgmRateKey[]): BgmRateKey[] => (typeof keys === '
 export async function consumeBgmDownload(
 	db: Queryable,
 	keyHashes: string | BgmRateKey[],
-	fmt: BgmFormat,
+	fmt: BgmLimitKind,
 	now = new Date(),
 	random: () => number = Math.random
 ): Promise<BgmRateResult> {
@@ -246,7 +300,7 @@ export async function consumeBgmDownload(
 
 const memory = new Map<string, { count: number; end: number }>();
 
-function consumeInMemory(keys: BgmRateKey[], fmt: BgmFormat, now: Date): BgmRateResult {
+function consumeInMemory(keys: BgmRateKey[], fmt: BgmLimitKind, now: Date): BgmRateResult {
 	const w = windowsFor(fmt, now);
 	const add = (hash: string, bucket: string, end: number) => {
 		const k = `${hash}|${bucket}`;
@@ -301,9 +355,14 @@ export function resetBgmRateLimitDb(): void {
  * ファイルの口から呼ぶ。数えたうえで、通してよいかを返す。
  * 数えられない時(秘密が無い・本番で DB が無い・DB の失敗)は BgmRateLimitUnavailable を投げる。
  */
-export async function limitBgmDownload(
+export function limitBgmDownload(identity: BgmRateIdentity, fmt: BgmFormat, now = new Date()): Promise<BgmRateResult> {
+	return limitBgmAction(identity, fmt, now);
+}
+
+/** 種類(mp3 / wav / star)を指定して数える。数えられない時の扱いは limitBgmDownload と同じ */
+export async function limitBgmAction(
 	identity: BgmRateIdentity,
-	fmt: BgmFormat,
+	fmt: BgmLimitKind,
 	now = new Date()
 ): Promise<BgmRateResult> {
 	const secret = env.BGM_PUBLIC_API_SECRET;
@@ -316,7 +375,7 @@ export async function limitBgmDownload(
 	if ('sub' in identity && (typeof identity.sub !== 'string' || identity.sub === '')) {
 		throw new BgmRateLimitUnavailable('subject is not available');
 	}
-	const keys = rateKeysFor(secret, identity);
+	const keys = rateKeysFor(secret, identity, fmt);
 	if (!env.DATABASE_URL) {
 		// vite dev で DB を用意していない手元だけ。本番のビルドでは import.meta.env.DEV が false になり、ここは通らない
 		if (import.meta.env.DEV) return consumeInMemory(keys, fmt, now);

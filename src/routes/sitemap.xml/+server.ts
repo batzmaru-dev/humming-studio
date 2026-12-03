@@ -3,6 +3,7 @@
 export const prerender = true;
 
 const SITE = 'https://humming-studio.com';
+// /bgm は「BGM広場」(無料の番組用 BGM。URL は /bgm のまま)
 const PATHS = ['/', '/features', '/bgm', '/terms', '/privacy', '/takedown'];
 
 export function GET() {

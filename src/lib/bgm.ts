@@ -1,7 +1,8 @@
 // BGM カタログの型と定数(サーバーとページの両方で使う。秘密や DB に触れる物はここに置かない)。
 
 /** 秘密が未設定(公開前)の案内。サーバーの応答と /bgm のエラーページで同じ文を使い、ページはこれで「準備中」を見分ける */
-export const BGM_UNCONFIGURED_MESSAGE = 'BGM カタログは準備中です。公開まで、もうしばらくお待ちください。';
+// アプリ向けの API(/api/v1/bgm/*)も同じ文を返すので、サイトの呼び名(BGM広場)は入れない
+export const BGM_UNCONFIGURED_MESSAGE = 'BGM は準備中です。公開まで、もうしばらくお待ちください。';
 
 export const BGM_CUES = ['intro', 'bed', 'sting', 'outro', 'mix'] as const;
 export type BgmCue = (typeof BGM_CUES)[number];
