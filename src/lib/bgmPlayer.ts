@@ -110,8 +110,13 @@ export interface TrackFilter {
 
 export const EMPTY_FILTER: TrackFilter = { query: '', selected: {}, ai: 'all', starredOnly: false, starred: new Set() };
 
+/** 検索語の正規化(絞り込みと、一覧の描く数の鍵 listKey で同じにする) */
+export function normalizeQuery(q: string): string {
+	return q.trim().toLowerCase();
+}
+
 export function filterTracks(list: readonly BgmTrack[], f: TrackFilter): BgmTrack[] {
-	const q = f.query.trim().toLowerCase();
+	const q = normalizeQuery(f.query);
 	const picked = Object.entries(f.selected).filter(([, v]) => v);
 	return list.filter((t) => {
 		if (f.ai === 'ai' && !t.aiGenerated) return false;
@@ -278,4 +283,66 @@ export function lengthOf(t: Pick<BgmTrack, 'cues'>): number | null {
 		.map((c) => c?.sec)
 		.filter((s): s is number => s != null);
 	return secs.length ? Math.max(...secs) : null;
+}
+
+// --- 一覧を少しずつ描く ---
+
+/**
+ * 一覧で一度に描く行の数。カタログは 2,157 曲(3,000 曲まで増える見込み)あり、全部を描くと
+ * HTML が数 MB・要素が数万個になって、性能の低いスマホで重くなる。最初は先頭のこの数だけを描き、
+ * 下へ進むと(または「さらに表示」を押すと)この数ずつ足す
+ */
+export const LIST_STEP = 100;
+
+/** 描いている数と、それがどの絞り込み・並びの時の物か(key は listKey の値) */
+export interface ListWindow {
+	key: string;
+	count: number;
+}
+
+/**
+ * 絞り込み・並びを表す鍵。これが変わったら描く数を LIST_STEP に戻す(前の条件で足した数を持ち越さない)。
+ * query は打ち終わって当てた方(debounce の後)を渡す。タグは選んでいない物('')を除き、並びに関係なく同じ鍵にする
+ */
+export function listKey(f: Pick<TrackFilter, 'query' | 'selected' | 'ai' | 'starredOnly'>, sort: SortKey): string {
+	const tags = Object.entries(f.selected)
+		.filter(([, v]) => v)
+		.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+	// 検索語は filterTracks と同じ正規化にする(「Rock」と「rock」は同じ結果なので、描く数も戻さない)
+	return JSON.stringify([normalizeQuery(f.query), tags, f.ai, f.starredOnly, sort]);
+}
+
+/**
+ * 描く行の数。win が今の鍵の物ならその数、違う(条件が変わった・まだ足していない)なら LIST_STEP。
+ * 0 〜 total に収める。サーバーとブラウザの最初の表示は、どちらも win が無いので同じ数になる
+ * (端末に覚えた物で最初の数を変えない。変えるとハイドレーションで食い違う)
+ */
+export function rowsToRender(total: number, win: ListWindow | null, key: string, step = LIST_STEP): number {
+	const n = win && win.key === key ? win.count : step;
+	return Math.max(0, Math.min(total, n));
+}
+
+/**
+ * 下へ進んだだけで(目印が画面に近づいただけで)自動で足すのは、描く数がこの数になるまで。その先はボタンを押した時だけ足す。
+ * 際限なく自動で足すと、End キーやスクロールバーで一番下へ行くたびに行が足されてフッター(利用規約・削除対応・
+ * 特定商取引法に基づく表記のリンク)が逃げ続け、全曲を読ませないと着けない。要素の数も際限なく増える
+ */
+export const AUTO_MORE_LIMIT = 500;
+
+/** 目印が画面に近づいた時に、自動で足してよいか(まだ残りがあり、描く数が AUTO_MORE_LIMIT 未満) */
+export function canAutoMore(rendered: number, total: number, limit = AUTO_MORE_LIMIT): boolean {
+	return rendered < total && rendered < limit;
+}
+
+/** 「さらに表示」の後に描く数(total を超えない) */
+export function moreRows(rendered: number, total: number, step = LIST_STEP): number {
+	return Math.max(0, Math.min(total, rendered + step));
+}
+
+/**
+ * 条件が変わった後の win。鍵が違えば捨てる(null)。rowsToRender は鍵が違えば LIST_STEP を返すが、
+ * win を残したままだと、条件を元に戻した時(並びを替えて戻した等)に前に足した数がよみがえるため
+ */
+export function syncListWindow(win: ListWindow | null, key: string): ListWindow | null {
+	return win && win.key === key ? win : null;
 }
