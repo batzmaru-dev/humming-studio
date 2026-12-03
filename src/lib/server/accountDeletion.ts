@@ -12,7 +12,7 @@ import {
 	listReservationsBySub,
 	type Show
 } from './store';
-import { tsunaguHosting } from './tsunagu-hosting';
+import { redactEmails, tsunaguHosting, userOwnerEmail } from './tsunagu-hosting';
 import { azuracast, azuracastConfigured } from './azuracast';
 import {
 	planAccountPurge,
@@ -57,6 +57,21 @@ export async function removeShow(show: Show, plan: ShowRemovalPlan = planShowRem
 				} catch (e) {
 					warnings.push(
 						`castopod episode not deleted: show=${plan.slug} episode=${ep.episodeId} tsunaguEpisodeId=${ep.tsunaguEpisodeId} (${e instanceof Error ? e.message : String(e)})`
+					);
+				}
+			}
+			// 番組そのものは残る(運営が手で消す)ので、利用者の連絡先メールをフィードから外しておく
+			// (予備のアドレス+非表示に戻す)。消した利用者のアドレスが公開フィードに残り続けないように。
+			// 利用者のアドレスが無い番組(運営が手作りして link した番組を含む)には送らない
+			if (
+				plan.tsunaguPodcastId !== null &&
+				(userOwnerEmail(show.ownerEmail) !== null || show.tsunaguOwnerEmailPending)
+			) {
+				try {
+					await tsunaguHosting.updatePodcast({ podcastId: plan.tsunaguPodcastId, ownerEmail: '' });
+				} catch (e) {
+					warnings.push(
+						`castopod owner email NOT removed from feed (remove by hand): show=${plan.slug} tsunaguPodcastId=${plan.tsunaguPodcastId} (${redactEmails(e instanceof Error ? e.message : String(e))})`
 					);
 				}
 			}

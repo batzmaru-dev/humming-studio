@@ -1,10 +1,17 @@
 import { json, error } from '@sveltejs/kit';
 import { isAdmin } from '$lib/server/pro';
 import { getShow, listShowSlugs, mutateShow } from '$lib/server/store';
-import { publicFeedUrl, tsunaguHosting } from '$lib/server/tsunagu-hosting';
-import { syncPendingEpisodes } from '$lib/server/tsunaguSync';
+import {
+	publicFeedUrl,
+	redactEmails,
+	tsunaguHosting,
+	userOwnerEmail
+} from '$lib/server/tsunagu-hosting';
+import { pushOwnerEmail, syncPendingEpisodes } from '$lib/server/tsunaguSync';
 
 export const prerender = false;
+// sync は 200 秒で打ち切る作り(syncPendingEpisodes)、syncOwnerEmail の全番組も番組ごとに順に送るため
+export const config = { maxDuration: 300 };
 
 /**
  * つなぐホスティング(Castopod)への移行の管理(運営用。Authorization: Bearer <ADMIN_TOKEN>)。
@@ -23,6 +30,18 @@ export const prerender = false;
  *          → Castopod に同じ回が既にあるエピソードを「送信済み」として記録する(二重投稿を避ける)。
  *        { action: "unmigrate", slug }
  *          → フィードの正本を Humming Studio に戻す(切り戻し用。Castopod 側の番組は消さない)。
+ *        { action: "syncOwnerEmail", slug? }
+ *          → 番組の連絡先メールを Castopod に送り直す。利用者が入れたアドレスがある番組だけフィードに出す
+ *            (itunes:email。Spotify 等の所有確認用)。メールアドレスそのものは応答にもログにも出さない。
+ *            slug 指定: その番組に送る。アドレスの無い番組には予備のアドレス+非表示を送る。
+ *            slug 省略: 利用者のアドレスがある番組と、前回送れなかった番組(tsunaguOwnerEmailPending)だけに送る。
+ *              アドレスの無い番組は skipped として飛ばす(運営が Castopod で手作りして link した番組の
+ *              アドレスを上書きしないため)。時間切れで残ったら remaining(残りの番組数)と next が返るので、
+ *              { action: "syncOwnerEmail", from: next } で続きから呼ぶ(remaining が 0 になるまで)。
+ *              注意: 全番組の実行は、利用者のアドレスをまとめて公開フィードに出す。実行前に運営の判断を取ること。
+ *            ok は Castopod がフィードの設定を応答で確かめられたときだけ true(confirmed === inFeed)。
+ *            confirmed が null なら Castopod 側のパッチが当たっていない(旧版は項目を黙って無視する)。
+ *            直ったかは、実際の RSS に <itunes:email> があることも確かめる。
  */
 export async function GET({ request }: { request: Request }) {
 	if (!isAdmin(request)) throw error(401, 'unauthorized');
@@ -56,7 +75,19 @@ export async function POST({ request }: { request: Request }) {
 		handle?: unknown;
 		episodeId?: unknown;
 		tsunaguEpisodeId?: unknown;
+		from?: unknown;
 	} | null;
+
+	// slug を省略できる(全番組が対象)ので、slug の必須チェックより前で扱う
+	if (body?.action === 'syncOwnerEmail') {
+		if (!tsunaguHosting.configured()) throw error(503, 'tsunagu hosting is not configured');
+		if (body.slug !== undefined && typeof body.slug !== 'string') throw error(400, 'slug is invalid');
+		const target = typeof body.slug === 'string' ? body.slug : undefined;
+		if (target !== undefined && !(await getShow(target))) throw error(404, 'show not found');
+		if (body.from !== undefined && typeof body.from !== 'string') throw error(400, 'from is invalid');
+		return json(await syncOwnerEmails(target, typeof body.from === 'string' ? body.from : undefined));
+	}
+
 	if (!body || typeof body.slug !== 'string') throw error(400, 'slug is required');
 	const slug = body.slug;
 	if (!(await getShow(slug))) throw error(404, 'show not found');
@@ -109,4 +140,90 @@ export async function POST({ request }: { request: Request }) {
 	}
 
 	throw error(400, 'unknown action');
+}
+
+interface OwnerEmailSyncResult {
+	slug: string;
+	/** Castopod がフィードの設定を応答で確かめられたか(confirmed === inFeed)。skipped は true */
+	ok: boolean;
+	/** フィードに連絡先メールを出すよう送ったか(利用者が自分でアドレスを入れている番組だけ true) */
+	inFeed: boolean;
+	/** Castopod が応答で返したフラグ(パッチが当たっていない Castopod では null) */
+	confirmed: boolean | null;
+	/** 送らなかった理由(全番組モードでアドレスの無い番組) */
+	skipped?: string;
+	error?: string;
+}
+
+/** 全番組モードで 1 回の呼び出しに使う時間(関数の実行時間 300 秒に余裕を残す) */
+const OWNER_EMAIL_SYNC_BUDGET_MS = 200_000;
+
+/**
+ * 連絡先メールを Castopod の番組へ送り直す。Castopod に番組が無い番組は飛ばす。
+ * 全番組モードは slug の昇順に進め、from があればその slug から始める(時間切れの続き用)。
+ */
+async function syncOwnerEmails(
+	slug?: string,
+	from?: string
+): Promise<{ results: OwnerEmailSyncResult[]; remaining: number; next?: string }> {
+	const started = Date.now();
+	const slugs = slug
+		? [slug]
+		: (await listShowSlugs()).sort().filter((s) => from === undefined || s >= from);
+	const results: OwnerEmailSyncResult[] = [];
+	for (let i = 0; i < slugs.length; i++) {
+		const s = slugs[i];
+		if (!slug && Date.now() - started > OWNER_EMAIL_SYNC_BUDGET_MS) {
+			return { results, remaining: slugs.length - i, next: s };
+		}
+		const show = await getShow(s);
+		if (!show?.tsunaguPodcastId) {
+			if (slug) {
+				results.push({
+					slug: s,
+					ok: false,
+					inFeed: false,
+					confirmed: null,
+					error: 'not linked to castopod'
+				});
+			}
+			continue;
+		}
+		const inFeed = userOwnerEmail(show.ownerEmail) !== null;
+		if (!slug && !inFeed && !show.tsunaguOwnerEmailPending) {
+			results.push({
+				slug: s,
+				ok: true,
+				inFeed: false,
+				confirmed: null,
+				skipped: 'no owner email (send with slug to reset castopod to the fallback address)'
+			});
+			continue;
+		}
+		try {
+			const podcast = await pushOwnerEmail(show);
+			const confirmed =
+				typeof podcast.owner_email_in_feed === 'boolean' ? podcast.owner_email_in_feed : null;
+			if (confirmed === inFeed) {
+				results.push({ slug: s, ok: true, inFeed, confirmed });
+			} else {
+				results.push({
+					slug: s,
+					ok: false,
+					inFeed,
+					confirmed,
+					error:
+						confirmed === null
+							? 'castopod did not report owner_email_in_feed (castopod-overrides patch not applied?)'
+							: `castopod reports owner_email_in_feed=${confirmed}`
+				});
+			}
+		} catch (e) {
+			// 失敗の理由に Castopod の応答本文が入る。万一アドレスが含まれていても出さない
+			const message = redactEmails(e instanceof Error ? e.message : String(e));
+			console.error(`[tsunagu-hosting] owner email sync failed for show=${s}: ${message}`);
+			results.push({ slug: s, ok: false, inFeed, confirmed: null, error: message });
+		}
+	}
+	return { results, remaining: 0 };
 }

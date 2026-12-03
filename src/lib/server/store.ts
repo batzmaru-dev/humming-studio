@@ -55,6 +55,12 @@ export interface Show {
 	 * Castopod のフィードへ 301 転送する。既存エピソードを送り終えてから立てる。
 	 */
 	tsunaguFeedMigratedAt?: string;
+	/**
+	 * 連絡先メールの変更を Castopod へ送れていない(通信の失敗など)。立っている間は、
+	 * 次の番組情報の保存・エピソードの公開・運営の syncOwnerEmail で送り直す。
+	 * (とくにアドレスを消したのに公開フィードに残り続けるのを防ぐため)
+	 */
+	tsunaguOwnerEmailPending?: boolean;
 	createdAt: string;
 	episodes: Episode[];
 	/** チームメンバー(オーナー以外の sub)。エピソードの公開・削除ができる */
