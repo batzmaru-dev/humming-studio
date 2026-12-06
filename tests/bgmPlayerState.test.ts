@@ -8,6 +8,8 @@ import { rowsToRender } from '$lib/bgmPlayer';
 vi.setConfig({ testTimeout: 30_000 });
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+/** 「次へ」「前へ」の待ち(SKIP_SETTLE_MS)より少し長く */
+const SKIP = 400;
 
 /** audio 要素の代わり。play / pause のイベントは、ブラウザと同じく後から(タスクで)届く */
 class FakeAudio extends EventTarget {
@@ -320,5 +322,192 @@ describe('BgmPlayer', () => {
 		await settle();
 		expect(p.playing).toBe(true);
 		expect(p.currentId).toBe(B.id);
+	});
+});
+
+describe('BgmPlayer のキューと履歴', () => {
+	test('キューの曲を先に鳴らし、使い切ったら並びの続き(キューに入れる前の位置の次)へ', async () => {
+		const p = makePlayer();
+		await p.play(A);
+		await settle();
+		p.enqueue(C.id);
+		expect(p.upNext).toEqual([C.id]);
+		p.next();
+		await tick(SKIP);
+		await settle();
+		expect(p.currentId).toBe(C.id);
+		expect(p.upNext).toEqual([]); // 鳴らした曲はキューから外す
+		p.next();
+		await tick(SKIP);
+		await settle();
+		expect(p.currentId).toBe(B.id); // C の次ではなく、並びで最後に鳴らした A の次
+	});
+
+	test('曲の終わりでもキューの先頭へ。「次に再生」は「キューに追加」より前に入る', async () => {
+		const p = makePlayer();
+		await p.play(A);
+		await settle();
+		p.enqueue(B.id);
+		p.enqueueNext(C.id);
+		expect(p.upNext).toEqual([C.id, B.id]);
+		FakeAudio.last!.finish();
+		await settle();
+		expect(p.currentId).toBe(C.id);
+		expect(p.upNext).toEqual([B.id]);
+	});
+
+	test('並びの最後の曲でも、キューに曲があれば「次へ」できる', async () => {
+		const p = makePlayer([A, B]);
+		await p.play(B);
+		await settle();
+		expect(p.hasNext()).toBe(false);
+		p.enqueue(A.id);
+		expect(p.hasNext()).toBe(true);
+	});
+
+	test('「前へ」は鳴らした順に戻る(キューから鳴らした曲の前は、その前に鳴らしていた曲)', async () => {
+		const p = makePlayer();
+		await p.play(B);
+		await settle();
+		p.enqueue(A.id);
+		p.next();
+		await tick(SKIP);
+		await settle();
+		expect(p.currentId).toBe(A.id);
+		p.prev();
+		await tick(SKIP);
+		await settle();
+		expect(p.currentId).toBe(B.id); // 並びの A の前(無い)ではなく、さっきまでの B
+	});
+
+	test('キューの i 番目をすぐ鳴らすと、その曲だけキューから外れる。消えた曲は飛ばす', async () => {
+		const p = makePlayer();
+		await p.play(A);
+		await settle();
+		p.enqueue(B.id);
+		p.enqueue(C.id);
+		p.playQueued(1);
+		await settle();
+		expect(p.currentId).toBe(C.id);
+		expect(p.upNext).toEqual([B.id]);
+		p.upNext = ['trk_gone', A.id];
+		p.next();
+		await tick(SKIP);
+		await settle();
+		expect(p.currentId).toBe(A.id);
+		expect(p.upNext).toEqual([]);
+	});
+
+	test('何も選んでいない時の再生ボタンは、キューの先頭から', async () => {
+		const p = makePlayer();
+		p.enqueue(C.id);
+		p.toggle();
+		await settle();
+		expect(p.currentId).toBe(C.id);
+		expect(p.upNext).toEqual([]);
+	});
+});
+
+describe('BgmPlayer の再生の計測', () => {
+	type Played = import('$lib/bgmStats').PlayedEntry;
+	const BED = track('trk_bed', { bed: { sec: 8 } });
+	function withStats(queue: BgmTrack[] = ALL) {
+		const byId = new Map([...ALL, BED].map((t) => [t.id, t]));
+		const played: Played[] = [];
+		const p = new mod.BgmPlayer({
+			track: (id) => byId.get(id),
+			queue: () => queue.map((t) => t.id),
+			order: () => ALL.map((t) => t.id),
+			siteName: 'test',
+			onPlayed: (e) => played.push(e)
+		});
+		return { p, played };
+	}
+	/** from 秒から to 秒まで、0.25 秒ずつ鳴った(timeupdate) */
+	function advance(from: number, to: number) {
+		const el = FakeAudio.last!;
+		for (let t = from; t <= to + 1e-9; t += 0.25) {
+			(el as unknown as { _t: number })._t = t;
+			el.dispatchEvent(new Event('timeupdate'));
+		}
+	}
+
+	test('すぐ次へ飛ばした曲は、鳴った秒数が 3 秒未満で届く(数える側で捨てる)', async () => {
+		const { p, played } = withStats();
+		await p.play(A);
+		await settle();
+		advance(0, 1);
+		p.next();
+		await tick(SKIP);
+		await settle();
+		expect(played).toHaveLength(1);
+		expect(played[0]).toMatchObject({ track: A.id, cue: 'mix', completed: false });
+		expect(played[0].listenedSec).toBeLessThan(3);
+	});
+
+	test('途中で次へ: 鳴った秒数と、離れた位置・曲の長さが届く', async () => {
+		const { p, played } = withStats();
+		await p.play(A);
+		await settle();
+		advance(0, 40);
+		p.next();
+		await tick(SKIP);
+		await settle();
+		expect(played[0]).toMatchObject({ track: A.id, completed: false, positionSec: 40, durationSec: 60 });
+		expect(played[0].listenedSec).toBeCloseTo(40, 0);
+	});
+
+	test('最後まで鳴った曲は完全視聴', async () => {
+		const { p, played } = withStats();
+		await p.play(A);
+		await settle();
+		advance(0, 59);
+		FakeAudio.last!.finish();
+		await settle();
+		expect(played[0]).toMatchObject({ track: A.id, completed: true });
+		expect(p.currentId).toBe(B.id);
+	});
+
+	test('シークで飛んだ分・止めていた間は、鳴った秒数に入れない', async () => {
+		const { p, played } = withStats();
+		await p.play(A);
+		await settle();
+		advance(0, 2);
+		advance(50, 52); // 50 秒へシークして 2 秒
+		p.toggle(); // 止める
+		await settle();
+		advance(52, 58); // 止めている間に timeupdate が来ても足さない
+		p.endSession();
+		expect(played[0].listenedSec).toBeGreaterThan(3.5);
+		expect(played[0].listenedSec).toBeLessThan(4.6);
+	});
+
+	test('止めて再開しても同じ 1 回の再生(締めない)。ページを離れる時に締める', async () => {
+		const { p, played } = withStats();
+		await p.play(A);
+		await settle();
+		advance(0, 5);
+		p.toggle();
+		await settle();
+		p.toggle();
+		await settle();
+		advance(5, 10);
+		expect(played).toHaveLength(0);
+		expect(p.sessionSnapshot()).toMatchObject({ track: A.id, positionSec: 10 });
+		p.destroy();
+		expect(played).toHaveLength(1);
+		expect(played[0].listenedSec).toBeCloseTo(10, 0);
+		p.endSession(); // 二度は数えない
+		expect(played).toHaveLength(1);
+	});
+
+	test('トーク用ループ(bed)は 1 周で完全視聴', async () => {
+		const { p, played } = withStats();
+		await p.play(BED, { cue: 'bed' });
+		await settle();
+		advance(0, 7.75);
+		advance(0, 1); // 頭に戻った
+		p.endSession();
+		expect(played[0]).toMatchObject({ track: 'trk_bed', cue: 'bed', completed: true });
 	});
 });

@@ -13,7 +13,11 @@
 		| 'volume'
 		| 'muted'
 		| 'chevron-down'
-		| 'close';
+		| 'close'
+		| 'queue'
+		| 'play-next'
+		| 'queue-add'
+		| 'up';
 	let { name, size = 20, class: cls = '' }: { name: IconName; size?: number; class?: string } = $props();
 </script>
 

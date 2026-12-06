@@ -29,13 +29,15 @@ export function resolveCue(track: Pick<BgmTrack, 'cues'>, wanted: BgmCue): BgmCu
 
 // --- 並び ---
 
-export type SortKey = 'mix' | 'new' | 'stars' | 'slow' | 'fast' | 'title';
+export type SortKey = 'mix' | 'new' | 'stars' | 'plays' | 'slow' | 'fast' | 'title';
 
 export const SORT_OPTIONS: { key: SortKey; label: string }[] = [
 	// 中身は「新しい順のまま AI 生成とそれ以外を散らした並び」で、選んだ曲・人気順ではないので「おすすめ」とは呼ばない
 	{ key: 'mix', label: '標準' },
 	{ key: 'new', label: '新しい順' },
 	{ key: 'stars', label: 'スターの多い順' },
+	// 直近 30 日の再生数(3 秒以上鳴った再生。bgmStats.ts)
+	{ key: 'plays', label: 'よく聴かれている順' },
 	{ key: 'slow', label: 'テンポが遅い順' },
 	{ key: 'fast', label: 'テンポが速い順' },
 	{ key: 'title', label: '曲名順' }
@@ -62,16 +64,20 @@ export function interleaveByAi<T extends Pick<BgmTrack, 'aiGenerated'>>(list: re
 	return placed.map((p) => p.t);
 }
 
-/** 並べ替え。元の配列は変えない。同じ値の曲はカタログの並び(新しい順)のまま */
-export function sortTracks(list: readonly BgmTrack[], sort: SortKey, stars: Readonly<Record<string, number>> = {}): BgmTrack[] {
+/**
+ * 並べ替え。元の配列は変えない。同じ値の曲はカタログの並び(新しい順)のまま。
+ * counts は「スターの多い順」ならスターの数、「よく聴かれている順」なら直近 30 日の再生数
+ */
+export function sortTracks(list: readonly BgmTrack[], sort: SortKey, counts: Readonly<Record<string, number>> = {}): BgmTrack[] {
 	switch (sort) {
 		case 'new':
 			return list.slice();
 		case 'mix':
 			return interleaveByAi(list);
 		case 'stars':
+		case 'plays':
 			return list
-				.map((t, i) => ({ t, i, n: stars[t.id] ?? 0 }))
+				.map((t, i) => ({ t, i, n: counts[t.id] ?? 0 }))
 				.sort((a, b) => b.n - a.n || a.i - b.i)
 				.map((x) => x.t);
 		case 'slow':

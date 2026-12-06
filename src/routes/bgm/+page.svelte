@@ -1,7 +1,9 @@
 <script lang="ts">
 	// BGM広場(/bgm)。番組用 BGM の無料配布を、音楽アプリ(Spotify・Apple Music のウェブ版)と同じ作法で聴けるページ。
 	// - 主役は曲の一覧(行)。行を押すとその曲が鳴り、画面の下のプレーヤーが出続ける
-	// - 曲が終わったら、いま見えている並び(絞り込み・並び替えの後)の次の曲へ
+	// - 曲が終わったら、キューに曲があればその先頭へ。空なら、いま見えている並び(絞り込み・並び替えの後)の次の曲へ。
+	//   キューは行の「…」の「次に再生」「キューに追加」で入れ、プレーヤーの「キュー」で並べ替え・外す(この端末が覚える)
+	// - 再生の計測(再生数・完全視聴・離脱位置)は、ブラウザでためてページを離れる時などにまとめて送る(statsReporter.ts)
 	// - スターは誰でも付けられる(サインイン不要・1 人 1 曲 1 つ。数えるのはサーバー、自分が付けた曲はこの端末が覚える)
 	// - 試聴・ダウンロードは押した時だけ /bgm/file から期限つき URL をもらう(最初の表示では音声を読み込まない)
 	// コメントは今回は作らない(誰が書けるか・公開前に確認するかを確認中)。足す時は、行の「…」の中と
@@ -32,7 +34,10 @@
 		type SortKey,
 		type TrackFilter
 	} from '$lib/bgmPlayer';
+	import { LS_QUEUE, sanitizeQueue } from '$lib/bgmQueue';
 	import { BgmPlayer, FileLinkError, fileLink } from './player.svelte';
+	import { StatsReporter } from './statsReporter';
+	import QueuePanel from './QueuePanel.svelte';
 	import Icon from './Icon.svelte';
 	import IconSprite from './IconSprite.svelte';
 	import PlayerBar from './PlayerBar.svelte';
@@ -64,6 +69,8 @@
 	const total = $derived(tracks.length);
 	const byId = $derived(new Map(tracks.map((t) => [t.id, t])));
 	const starsEnabled = $derived(data.stars != null);
+	/** 「よく聴かれている順」を出すか。直近 30 日の再生数を読めて、1 曲でも記録がある時だけ(記録が無いうちは標準の並びと同じになるため) */
+	const playsEnabled = $derived(data.plays != null && Object.keys(data.plays.counts).length > 0);
 	const description = $derived(
 		`ポッドキャスト・ラジオ・動画に使える BGM を${total > 0 ? ` ${total} 曲、` : ''}無料で配布しています。聴きながら選んで、オープニング・トーク用ループ・コーナー転換・エンディングを MP3 / WAV でダウンロードできます。商用利用可・クレジット表記は任意。`
 	);
@@ -183,7 +190,7 @@
 	let query = $state('');
 	let starredOnly = $state(false);
 	let sort = $state<SortKey>(DEFAULT_SORT);
-	/** 「スターの多い順」は選んだ時点の数で並べる(押すたびに並びが動かないように) */
+	/** 「スターの多い順」「よく聴かれている順」は選んだ時点の数で並べる(押すたびに並びが動かないように) */
 	let sortCounts = $state<Record<string, number>>({});
 
 	/**
@@ -289,6 +296,7 @@
 
 	function setSort(next: SortKey) {
 		if (next === 'stars') sortCounts = Object.fromEntries(tracks.map((t) => [t.id, starCount(t.id)]));
+		if (next === 'plays') sortCounts = { ...(data.plays?.counts ?? {}) };
 		sort = next;
 	}
 	function pick(key: string, value: string) {
@@ -303,12 +311,53 @@
 
 	// --- 再生 ---
 
+	const stats = new StatsReporter();
 	const player = new BgmPlayer({
 		track: (id) => byId.get(id),
 		queue: () => visible.map((t) => t.id),
 		order: () => ordered.map((t) => t.id),
-		siteName: `${NAME} - Humming Studio`
+		siteName: `${NAME} - Humming Studio`,
+		onPlayed: (e) => stats.record(e)
 	});
+
+	// --- キュー ---
+
+	let queueOpen = $state(false);
+	/** キューを開いたボタン(閉じたらそこへフォーカスを戻す) */
+	let queueOpener: HTMLElement | null = null;
+	function openQueue() {
+		queueOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		queueOpen = true;
+	}
+	function closeQueue() {
+		queueOpen = false;
+		queueOpener?.focus({ preventScroll: true });
+		queueOpener = null;
+	}
+	/** 行の「…」の「次に再生」「キューに追加」 */
+	function enqueue(t: BgmTrack, next: boolean) {
+		closeMenu(true);
+		if (next) {
+			player.enqueueNext(t.id);
+			showNotice(`「${t.title}」を次に再生します。`);
+		} else if (player.enqueue(t.id)) {
+			showNotice(`「${t.title}」をキューに追加しました(${player.upNext.length} 曲目)。`);
+		} else {
+			showNotice('キューがいっぱいです。プレーヤーの「キュー」から曲を外してください。');
+		}
+	}
+
+	// ページを離れる・隠れる時に、計測をまとめて送る
+	function onVisibility() {
+		if (document.visibilityState !== 'hidden') return;
+		// 鳴っている・止めている再生は締めずに控えだけ残す(裏で鳴り続ける・戻って続きを聴くことがあるため)
+		stats.saveOpen(player.sessionSnapshot());
+		stats.flush();
+	}
+	function onPageHide() {
+		player.endSession();
+		stats.flush();
+	}
 
 	/**
 	 * 行を押した時。今の曲なら(止まっていれば)続きから、違う曲ならその曲を頭から
@@ -508,10 +557,35 @@
 		} catch {
 			/* 読めない環境では、何も覚えていない状態で始める */
 		}
+		try {
+			player.upNext = sanitizeQueue(JSON.parse(localStorage.getItem(LS_QUEUE) ?? '[]'), (id) => byId.has(id));
+		} catch {
+			/* 読めない時は空のキューで始める */
+		}
 		sortCounts = Object.fromEntries(tracks.map((t) => [t.id, starCount(t.id)]));
 		ready = true;
+		void stats.load();
+		document.addEventListener('visibilitychange', onVisibility);
+		window.addEventListener('pagehide', onPageHide);
 	});
-	onDestroy(() => player.destroy());
+	onDestroy(() => {
+		player.destroy();
+		stats.flush();
+		stats.destroy();
+		if (typeof document !== 'undefined') {
+			document.removeEventListener('visibilitychange', onVisibility);
+			window.removeEventListener('pagehide', onPageHide);
+		}
+	});
+	$effect(() => {
+		const q = player.upNext;
+		if (!ready) return;
+		try {
+			localStorage.setItem(LS_QUEUE, JSON.stringify(q));
+		} catch {
+			/* 保存できなくてもよい(この表示の間だけ覚える) */
+		}
+	});
 	$effect(() => {
 		const v = player.volume;
 		try {
@@ -633,7 +707,7 @@
 					<span class="shrink-0">並び</span>
 					<select class="input w-full sm:w-auto" value={sort} onchange={(e) => setSort((e.currentTarget as HTMLSelectElement).value as SortKey)}>
 						{#each SORT_OPTIONS as o (o.key)}
-							{#if o.key !== 'stars' || starsEnabled}<option value={o.key}>{o.label}</option>{/if}
+							{#if (o.key !== 'stars' || starsEnabled) && (o.key !== 'plays' || playsEnabled)}<option value={o.key}>{o.label}</option>{/if}
 						{/each}
 					</select>
 				</label>
@@ -811,10 +885,10 @@
 						<button
 							type="button"
 							class="more"
-							aria-label={`${t.title} の場面ごとの試聴・ダウンロード`}
+							aria-label={`${t.title} のメニュー(キュー・場面ごとの試聴・ダウンロード)`}
 							aria-haspopup="dialog"
 							aria-expanded={menu?.id === t.id}
-							title="場面ごとの試聴・ダウンロード"
+							title="キュー・場面ごとの試聴・ダウンロード"
 							onclick={(e) => openMenu(t, e.currentTarget as HTMLElement)}><Icon name="more" size={18} /></button
 						>
 					</li>
@@ -877,10 +951,15 @@
 		{busyKey}
 		ontogglestar={toggleStar}
 		ondownload={download}
+		onqueue={openQueue}
 	/>
 {/if}
 
-<!-- 行の「…」: 場面ごとの試聴・ダウンロード(PC 幅は行の横、スマホ幅は下から出す板) -->
+{#if queueOpen}
+	<QueuePanel {player} track={(id) => byId.get(id)} onclose={closeQueue} />
+{/if}
+
+<!-- 行の「…」: キュー(次に再生・キューに追加)と、場面ごとの試聴・ダウンロード(PC 幅は行の横、スマホ幅は下から出す板) -->
 {#if menu && menuTrack}
 	<button type="button" class="menu-backdrop sm:hidden" aria-label="閉じる" onclick={() => closeMenu()}></button>
 	<div
@@ -889,12 +968,20 @@
 		style="top: {menuPos.top}px; left: {menuPos.left}px"
 		role="dialog"
 		tabindex="-1"
-		aria-label={`${menuTrack.title} の場面ごとの試聴・ダウンロード`}
+		aria-label={`${menuTrack.title} のメニュー`}
 	>
 		<!-- 閉じるボタン(スマホ幅の下からの板は、背景を押す以外にも閉じ方を出す) -->
 		<div class="mb-1 flex items-center justify-end gap-2 sm:hidden">
 			<span class="mr-auto ml-[calc(50%-2.5rem)] h-1 w-10 rounded-full bg-surface-700" aria-hidden="true"></span>
 			<button type="button" class="menu-close" aria-label="閉じる" onclick={() => closeMenu(true)}><Icon name="close" size={20} /></button>
+		</div>
+		<div class="mb-3 grid grid-cols-2 gap-2 border-b border-surface-800 pb-3">
+			<button type="button" class="btn btn-sm preset-tonal min-h-11 gap-1.5" onclick={() => enqueue(menuTrack, true)}
+				><Icon name="play-next" size={18} />次に再生</button
+			>
+			<button type="button" class="btn btn-sm preset-tonal min-h-11 gap-1.5" onclick={() => enqueue(menuTrack, false)}
+				><Icon name="queue-add" size={18} />キューに追加</button
+			>
 		</div>
 		<TrackPanel
 			track={menuTrack}
