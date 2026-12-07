@@ -17,7 +17,8 @@
 		starCount,
 		busyKey,
 		ontogglestar,
-		ondownload
+		ondownload,
+		onqueue
 	}: {
 		player: BgmPlayer;
 		license: BgmLicense;
@@ -27,7 +28,11 @@
 		busyKey: string | null;
 		ontogglestar: (t: BgmTrack) => void;
 		ondownload: (e: MouseEvent, t: BgmTrack, cue: BgmCue, fmt: 'mp3' | 'wav') => void;
+		/** キューの一覧を開く */
+		onqueue: () => void;
 	} = $props();
+
+	const queueLabel = $derived(player.upNext.length ? `キュー(${player.upNext.length} 曲)` : 'キュー');
 
 	const track = $derived(player.track);
 	const cueInfo = $derived(CUE_LABELS.find((c) => c.cue === player.cue));
@@ -355,6 +360,17 @@
 					/>
 				</div>
 				<button
+					type="button"
+					class="btn btn-sm preset-tonal relative shrink-0 gap-1"
+					aria-label={queueLabel}
+					aria-haspopup="dialog"
+					title="キュー(次に再生する曲)"
+					onclick={onqueue}
+					><Icon name="queue" size={16} /><span class="hidden xl:inline">キュー</span>{#if player.upNext.length}<span
+							class="q-count tabular-nums">{player.upNext.length}</span
+						>{/if}</button
+				>
+				<button
 					bind:this={downloadBtn}
 					type="button"
 					class="btn btn-sm preset-tonal shrink-0 gap-1"
@@ -528,6 +544,11 @@
 					{/each}
 				</div>
 			</div>
+
+			<button type="button" class="btn preset-tonal min-h-11 w-full justify-between" aria-haspopup="dialog" onclick={onqueue}>
+				<span class="inline-flex items-center gap-2"><Icon name="queue" size={18} />キュー(次に再生する曲)</span>
+				<span class="text-sm text-surface-400 tabular-nums">{player.upNext.length ? `${player.upNext.length} 曲` : '空'}</span>
+			</button>
 
 			{#if track && player.cue}
 				<div>
@@ -708,5 +729,15 @@
 		.sheet {
 			animation: none;
 		}
+	}
+	.q-count {
+		min-width: 1.25rem;
+		border-radius: 9999px;
+		background: var(--color-primary-500);
+		color: var(--color-surface-950);
+		padding: 0 0.3rem;
+		font-size: 0.7rem;
+		font-weight: 700;
+		line-height: 1.25rem;
 	}
 </style>

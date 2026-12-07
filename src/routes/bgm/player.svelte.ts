@@ -4,11 +4,25 @@
 // - 同じ曲・同じ場面の URL は、期限の 1 分前までは取り直さない(回数制限を無駄に使わない)
 // - 「次へ」「前へ」を続けて押した時は、止まってから SKIP_SETTLE_MS 待って URL をもらう
 //   (押した曲の名前はすぐ出す。途中で飛ばした曲の分は数えない)
-// - 曲が終わったら、いま見えている並び(絞り込み・並び替えの後)の次の曲へ。最後の曲で止まる
+// - 曲が終わったら、キュー(upNext)に曲があればその先頭へ。空なら、いま見えている並び(絞り込み・並び替えの後)で
+//   並びから最後に鳴らした曲の次へ。最後の曲で止まる(決め方は $lib/bgmQueue.ts)
+// - 「前へ」は鳴らした順の履歴で戻る(キューの曲も含む)
+// - 再生の計測: 1 回の再生(曲を鳴らし始めてから、別の曲へ移る・ページを離れるまで)の終わりに deps.onPlayed へ渡す
+//   (数えるかどうか・送り方は $lib/bgmStats.ts と statsReporter.ts)
 // - トーク用ループ(bed)はつなぎ目を聴けるように繰り返し、LOOP_PASSES 回まわったら次の曲へ
 // - OS のメディアキー・ロック画面(Media Session API)に曲名と操作を出す
 import type { BgmCue, BgmTrack } from '$lib/bgm';
-import { SEEK_STEP_SEC, cueLabel, nextTrackId, prevTrack, resolveCue } from '$lib/bgmPlayer';
+import { SEEK_STEP_SEC, cueLabel, resolveCue } from '$lib/bgmPlayer';
+import {
+	chooseNext,
+	choosePrev,
+	pushHistory,
+	queueAppend,
+	queueInsertNext,
+	queueMove,
+	queueRemoveAt
+} from '$lib/bgmQueue';
+import type { PlayedEntry } from '$lib/bgmStats';
 
 /** 「次へ」「前へ」を押してから URL をもらうまでの待ち */
 export const SKIP_SETTLE_MS = 300;
@@ -52,6 +66,19 @@ export interface PlayerDeps {
 	order(): string[];
 	/** 一覧の名前(ロック画面の「アルバム」欄に出す) */
 	siteName: string;
+	/** 1 回の再生が終わった時(数えるかどうかは受け取った側が決める) */
+	onPlayed?(e: PlayedEntry): void;
+}
+
+/** どこから鳴らしたか。list = 一覧(並び)・queue = キュー・history = 「前へ」の履歴 */
+export type PlayFrom = 'list' | 'queue' | 'history';
+
+/** 計測中の 1 回の再生 */
+interface Session {
+	track: string;
+	cue: BgmCue;
+	listened: number;
+	completed: boolean;
 }
 
 export class BgmPlayer {
@@ -70,6 +97,14 @@ export class BgmPlayer {
 	volume = $state(0.8);
 	muted = $state(false);
 	notice = $state<string | null>(null);
+	/** キュー(利用者が組んだ「次に流す曲」の列)。保存・読み込みは画面(+page.svelte)が行う */
+	upNext = $state<string[]>([]);
+
+	/** 並びから最後に鳴らした曲(キューの曲を挟んだ後に、並びのどこへ戻るか) */
+	private contextId = $state<string | null>(null);
+	/** 鳴らした順の履歴(「前へ」で戻る) */
+	private history: string[] = [];
+	private session: Session | null = null;
 
 	private el: HTMLAudioElement | null = null;
 	private unlocked = false;
@@ -91,14 +126,21 @@ export class BgmPlayer {
 	// --- 操作 ---
 
 	/** 曲を鳴らす。cue を渡すと、選んだ場面もそれに変える。押した操作の中で(await の前に)呼ぶこと */
-	async play(t: BgmTrack, opts: { cue?: BgmCue; settleMs?: number; startAt?: number } = {}) {
+	async play(t: BgmTrack, opts: { cue?: BgmCue; settleMs?: number; startAt?: number; from?: PlayFrom } = {}) {
 		if (opts.cue) this.wantedCue = opts.cue;
 		const cue = resolveCue(t, this.wantedCue);
 		if (!cue) {
 			this.notice = 'この曲には再生できるファイルがありません。';
 			return;
 		}
+		this.moveTo(t.id, opts.from ?? 'list');
 		return this.start(t, cue, false, opts);
+	}
+
+	/** 別の曲へ移る時の、履歴と「並びのどこにいるか」の付け替え */
+	private moveTo(id: string, from: PlayFrom) {
+		if (this.currentId && this.currentId !== id && from !== 'history') this.history = pushHistory(this.history, this.currentId);
+		if (from === 'list' || (from === 'history' && this.deps.queue().includes(id))) this.contextId = id;
 	}
 
 	/**
@@ -107,11 +149,17 @@ export class BgmPlayer {
 	 */
 	async playCue(t: BgmTrack, cue: BgmCue) {
 		if (!t.cues[cue]) return this.play(t);
+		this.moveTo(t.id, 'list');
 		return this.start(t, cue, true);
 	}
 
-	private async start(t: BgmTrack, cue: BgmCue, adhoc: boolean, opts: { settleMs?: number; startAt?: number } = {}) {
+	private async start(t: BgmTrack, cue: BgmCue, adhoc: boolean, opts: { settleMs?: number; startAt?: number; resume?: boolean } = {}) {
 		const seq = ++this.seq;
+		// 新しい再生なら、前の再生を締めて計測を始め直す(止めた位置から鳴らし直す・URL の取り直しは同じ再生の続き)
+		if (!opts.resume || !this.session) {
+			this.endSession();
+			this.session = { track: t.id, cue, listened: 0, completed: false };
+		}
 		const el = this.ensure();
 		this.unlock(el);
 		this.currentId = t.id;
@@ -122,7 +170,7 @@ export class BgmPlayer {
 		this.notice = null;
 		this.position = opts.startAt ?? 0;
 		this.duration = t.cues[cue]?.sec ?? 0;
-		this.loops = 0;
+		if (!opts.resume) this.loops = 0; // URL の取り直し(同じ再生の続き)では、トーク用ループの周回数を数え直さない
 		this.lastTime = 0;
 		this.pendingSeek = opts.startAt ?? null;
 		this.updateMetadata(t, cue);
@@ -153,9 +201,10 @@ export class BgmPlayer {
 	toggle() {
 		const t = this.track;
 		if (!t) {
-			const first = this.deps.queue()[0];
-			const ft = first ? this.deps.track(first) : undefined;
-			if (ft) void this.play(ft);
+			const r = chooseNext({ upNext: this.upNext, visible: this.deps.queue(), order: this.deps.order(), contextId: null, currentId: null });
+			const ft = r ? this.deps.track(r.id) : undefined;
+			if (r?.fromQueue) this.upNext = this.upNext.slice(1);
+			if (ft) void this.play(ft, { from: r?.fromQueue ? 'queue' : 'list' });
 			return;
 		}
 		const el = this.ensure();
@@ -172,40 +221,126 @@ export class BgmPlayer {
 		if (cached && cached.until > Date.now() && el.src === cached.url) {
 			this.unlock(el);
 			this.playing = true;
+			// 最後まで鳴って止まった曲(並びの最後)をもう一度鳴らす時は、新しい再生として数える
+			if (!this.session && this.cue) this.session = { track: t.id, cue: this.cue, listened: 0, completed: false };
 			el.play().catch(() => {
 				this.playing = false;
 			});
 		} else if (this.cue) {
 			// URL の期限が切れた・まだ読み込んでいない → 取り直して、止めた位置から(場面はそのまま)
-			void this.start(t, this.cue, this.adhoc, { startAt: this.position });
+			void this.start(t, this.cue, this.adhoc, { startAt: this.position, resume: true });
 		} else {
 			void this.play(t, { startAt: this.position });
 		}
 	}
 
 	next(auto = false) {
-		const id = nextTrackId(this.deps.queue(), this.currentId, this.deps.order());
-		const t = id ? this.deps.track(id) : undefined;
-		if (!t) {
+		// キューの先頭がカタログから消えていたら飛ばす
+		while (this.upNext.length && !this.deps.track(this.upNext[0])) this.upNext = this.upNext.slice(1);
+		const r = chooseNext(this.nextInput());
+		const t = r ? this.deps.track(r.id) : undefined;
+		if (!r || !t) {
 			if (auto) this.stopAtEnd();
 			return;
 		}
-		void this.play(t, { settleMs: auto ? 0 : SKIP_SETTLE_MS });
+		if (r.fromQueue) this.upNext = this.upNext.slice(1);
+		void this.play(t, { settleMs: auto ? 0 : SKIP_SETTLE_MS, from: r.fromQueue ? 'queue' : 'list' });
 	}
 
 	prev() {
-		const r = prevTrack(this.deps.queue(), this.currentId, this.position, this.deps.order());
+		const r = choosePrev(
+			{ history: this.history, visible: this.deps.queue(), order: this.deps.order(), currentId: this.currentId, positionSec: this.position },
+			(id) => !!this.deps.track(id)
+		);
+		if (r.popped) this.history = this.history.slice(0, this.history.length - r.popped);
 		if (!r.id) return;
 		if (r.restart) {
 			this.seek(0);
 			return;
 		}
 		const t = this.deps.track(r.id);
-		if (t) void this.play(t, { settleMs: SKIP_SETTLE_MS });
+		if (t) void this.play(t, { settleMs: SKIP_SETTLE_MS, from: 'history' });
 	}
 
 	hasNext(): boolean {
-		return nextTrackId(this.deps.queue(), this.currentId, this.deps.order()) != null;
+		// next() と同じく、キューの中でカタログから消えた曲は飛ばして考える
+		return chooseNext({ ...this.nextInput(), upNext: this.upNext.filter((id) => !!this.deps.track(id)) }) != null;
+	}
+
+	private nextInput() {
+		return {
+			upNext: this.upNext,
+			visible: this.deps.queue(),
+			order: this.deps.order(),
+			contextId: this.contextId,
+			currentId: this.currentId
+		};
+	}
+
+	/** キューを使い切った後に流れる並びの続きを決める入力(表示用) */
+	listContext(): { visible: string[]; order: string[]; contextId: string | null; currentId: string | null } {
+		return { visible: this.deps.queue(), order: this.deps.order(), contextId: this.contextId, currentId: this.currentId };
+	}
+
+	// --- キュー ---
+
+	/** 「次に再生」(キューの先頭に入れる) */
+	enqueueNext(id: string) {
+		this.upNext = queueInsertNext(this.upNext, id);
+	}
+	/** 「キューに追加」(末尾に入れる)。満杯で入らなかった時は false */
+	enqueue(id: string): boolean {
+		const before = this.upNext.length;
+		this.upNext = queueAppend(this.upNext, id);
+		return this.upNext.length > before;
+	}
+	removeQueued(i: number) {
+		this.upNext = queueRemoveAt(this.upNext, i);
+	}
+	moveQueued(from: number, to: number) {
+		this.upNext = queueMove(this.upNext, from, to);
+	}
+	clearQueue() {
+		this.upNext = [];
+	}
+	/** キューの i 番目をすぐ鳴らす(その曲はキューから外す。前にある曲は残す) */
+	playQueued(i: number) {
+		const id = this.upNext[i];
+		const t = id ? this.deps.track(id) : undefined;
+		this.upNext = queueRemoveAt(this.upNext, i);
+		if (t) void this.play(t, { from: 'queue' });
+	}
+
+	// --- 計測 ---
+
+	/** 今の再生を締める(ページを離れる時にも呼ぶ)。数えるかどうかは deps.onPlayed が決める */
+	endSession() {
+		const s = this.session;
+		this.session = null;
+		if (!s || !this.deps.onPlayed) return;
+		const sameTrack = this.currentId === s.track && this.cue === s.cue;
+		this.deps.onPlayed({
+			track: s.track,
+			cue: s.cue,
+			listenedSec: s.listened,
+			completed: s.completed,
+			positionSec: sameTrack ? this.position : 0,
+			durationSec: sameTrack ? this.duration : 0
+		});
+	}
+
+	/** 今の再生がここで終わったとした時の記録(締めずに見るだけ。ページが隠れた時に控えておくため) */
+	sessionSnapshot(): PlayedEntry | null {
+		const s = this.session;
+		if (!s) return null;
+		return {
+			track: s.track,
+			cue: s.cue,
+			listenedSec: s.listened,
+			completed: s.completed,
+			positionSec: this.position,
+			durationSec: this.duration
+		};
 	}
 
 	/** 場面を切り替える。今の曲があれば、その場面を頭から鳴らす */
@@ -257,6 +392,7 @@ export class BgmPlayer {
 	 * (サイトの他のページへ移った時・開発時の差し替え)
 	 */
 	destroy() {
+		this.endSession();
 		this.seq++;
 		this.playing = false;
 		this.loading = false;
@@ -285,6 +421,7 @@ export class BgmPlayer {
 
 	/** 並びの最後の曲が終わった時。止めて、その曲の頭に戻す(繰り返しはしない) */
 	private stopAtEnd() {
+		this.endSession();
 		this.seq++;
 		this.playing = false;
 		this.loading = false;
@@ -381,8 +518,12 @@ export class BgmPlayer {
 		el.addEventListener('timeupdate', () => {
 			if (!mine() || this.loading) return;
 			const t = el.currentTime;
+			// 実際に音が出ていた時間を足す(シーク・ループの巻き戻り・止まっていた間の飛びは足さない)
+			const dt = t - this.lastTime;
+			if (this.session && !el.paused && dt > 0 && dt < 1.5) this.session.listened += dt;
 			if (el.loop && t + 0.5 < this.lastTime) {
-				// トーク用ループが頭に戻った
+				// トーク用ループが頭に戻った(1 周を最後まで聴いたとみなす)
+				if (this.session) this.session.completed = true;
 				this.loops++;
 				if (this.loops >= LOOP_PASSES) {
 					this.lastTime = 0;
@@ -396,6 +537,7 @@ export class BgmPlayer {
 		});
 		el.addEventListener('ended', () => {
 			if (!mine()) return;
+			if (this.session) this.session.completed = true;
 			this.position = this.duration;
 			this.next(true);
 		});
@@ -412,7 +554,7 @@ export class BgmPlayer {
 			const now = Date.now();
 			if (now - this.lastRetryAt > RETRY_INTERVAL_MS) {
 				this.lastRetryAt = now;
-				void this.start(t, this.cue, this.adhoc, { startAt: this.position });
+				void this.start(t, this.cue, this.adhoc, { startAt: this.position, resume: true });
 				return;
 			}
 			this.seq++;

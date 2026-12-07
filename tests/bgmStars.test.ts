@@ -17,6 +17,7 @@ import {
 	starVoterHash
 } from '$lib/server/bgmStars';
 import { STAR_MESSAGES } from '$lib/server/bgmHttp';
+import { resetBgmPlayStats } from '$lib/server/bgmPlayStats';
 import * as star from '../src/routes/bgm/star/+server';
 import { load as pageLoad } from '../src/routes/bgm/+page.server';
 import { resetTestDb, testDb } from './shims/neon';
@@ -36,6 +37,7 @@ beforeEach(async () => {
 	resetBgmRateLimitMemory();
 	resetBgmCatalogCache();
 	resetBgmStars();
+	resetBgmPlayStats();
 	env.BGM_PUBLIC_API_SECRET = SECRET;
 	env.DATABASE_URL = 'pglite://test';
 });
@@ -307,7 +309,7 @@ describe('曲ごとの数の配り方(/bgm のページの読み込み)', () => 
 	test('表示ごとに DB を引かない(数は STAR_COUNTS_TTL_MS のあいだ持つ)。自分の操作は持っている数にすぐ反映する', async () => {
 		catalog();
 		const spy = vi.spyOn(Pool.prototype, 'query');
-		const countReads = () => spy.mock.calls.filter(([sql]) => /GROUP BY track_id/.test(String(sql))).length;
+		const countReads = () => spy.mock.calls.filter(([sql]) => /FROM bgm_stars GROUP BY track_id/.test(String(sql))).length;
 		await load();
 		await load();
 		await load();
@@ -335,7 +337,7 @@ describe('曲ごとの数の配り方(/bgm のページの読み込み)', () => 
 	test('持つ時間(30 分)が過ぎたら 1 回だけ読み直す', async () => {
 		catalog();
 		const spy = vi.spyOn(Pool.prototype, 'query');
-		const countReads = () => spy.mock.calls.filter(([sql]) => /GROUP BY track_id/.test(String(sql))).length;
+		const countReads = () => spy.mock.calls.filter(([sql]) => /FROM bgm_stars GROUP BY track_id/.test(String(sql))).length;
 		const t0 = Date.now();
 		await getBgmStarCounts(t0);
 		await getBgmStarCounts(t0 + STAR_COUNTS_TTL_MS - 1);
@@ -355,8 +357,9 @@ describe('曲ごとの数の配り方(/bgm のページの読み込み)', () => 
 		const out = (await load()) as unknown as { tracks: unknown[]; stars: unknown };
 		expect(out.tracks.length).toBeGreaterThan(0);
 		expect(out.stars).toBeNull();
+		expect((out as unknown as { plays: unknown }).plays).toBeNull(); // 再生数も出さない(よく聴かれている順を隠す)
 		for (let i = 0; i < 4; i++) expect(await getBgmStarCounts()).toBeNull();
-		expect(spy).toHaveBeenCalledTimes(1);
+		expect(spy.mock.calls.filter(([sql]) => /bgm_stars/.test(String(sql)))).toHaveLength(1);
 		expect(STAR_COUNTS_FAIL_BACKOFF_MS).toBeGreaterThan(0);
 	});
 

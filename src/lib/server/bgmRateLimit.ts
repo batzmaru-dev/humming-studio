@@ -68,12 +68,22 @@ export const BGM_DOWNLOAD_LIMITS: Record<BgmFormat, { perHour: number; perDay: n
 /** スターを付ける・外す操作の上限(根拠は BGM_DOWNLOAD_LIMITS のコメント) */
 export const BGM_STAR_LIMITS = { perHour: 60, perDay: 300 };
 
+/**
+ * 再生の計測の送信(POST /bgm/stats)の上限。ブラウザは、ページを離れる・隠れる時(ためた分がある時だけ)と、
+ * 20 件・10 分ごとにまとめて送る。普通に聴く人は 1 時間に数回〜10 回ほど。タブを 2 分おきに替え続ける人は
+ * 超えることがあり、その分は捨てる(数の水増しを抑えるのを優先し、取りこぼしは許す)。
+ * 1 回の送信は 1 行 STATS_MAX_PLAYS_PER_ITEM・合計 STATS_MAX_PLAYS_PER_BEACON 回まで($lib/bgmStats.ts)なので、
+ * IP 1 つで足せる数は 1 日に 1 曲・1 場面あたり 200 × 20 回まで
+ */
+export const BGM_STATS_LIMITS = { perHour: 30, perDay: 200 };
+
 /** 数える種類。ファイルは形式ごと、スターは操作ごとに、別々の窓で数える(同じ表 bgm_download_counts の bucket で分ける) */
-export type BgmLimitKind = BgmFormat | 'star';
+export type BgmLimitKind = BgmFormat | 'star' | 'stats';
 
 const LIMITS: Record<BgmLimitKind, { perHour: number; perDay: number }> = {
 	...BGM_DOWNLOAD_LIMITS,
-	star: BGM_STAR_LIMITS
+	star: BGM_STAR_LIMITS,
+	stats: BGM_STATS_LIMITS
 };
 
 /**
@@ -93,7 +103,8 @@ export const BGM_IPV6_PREFIX48_FACTOR = 4;
 export const BGM_IPV6_PREFIX48_FACTOR_BY_KIND: Record<BgmLimitKind, number> = {
 	mp3: 2,
 	wav: BGM_IPV6_PREFIX48_FACTOR,
-	star: BGM_IPV6_PREFIX48_FACTOR
+	star: BGM_IPV6_PREFIX48_FACTOR,
+	stats: BGM_IPV6_PREFIX48_FACTOR
 };
 
 /** 古い行を消す確率(1 回の呼び出しあたり)。毎回 DELETE を流すと DB の仕事が倍になるため、ときどきにする */
@@ -359,7 +370,7 @@ export function limitBgmDownload(identity: BgmRateIdentity, fmt: BgmFormat, now 
 	return limitBgmAction(identity, fmt, now);
 }
 
-/** 種類(mp3 / wav / star)を指定して数える。数えられない時の扱いは limitBgmDownload と同じ */
+/** 種類(mp3 / wav / star / stats)を指定して数える。数えられない時の扱いは limitBgmDownload と同じ */
 export async function limitBgmAction(
 	identity: BgmRateIdentity,
 	fmt: BgmLimitKind,

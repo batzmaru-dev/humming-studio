@@ -116,7 +116,7 @@ describe('IPv6 の /48', () => {
 
 describe('IPv6 の /48(種類ごとの倍数)と、スターの回線の単位', () => {
 	test('mp3 の /48 は /64 の 2 倍まで(全 1,495 本を 1 時間あまりで取れないように)。wav・スターは 4 倍のまま', async () => {
-		expect(BGM_IPV6_PREFIX48_FACTOR_BY_KIND).toEqual({ mp3: 2, wav: 4, star: 4 });
+		expect(BGM_IPV6_PREFIX48_FACTOR_BY_KIND).toEqual({ mp3: 2, wav: 4, star: 4, stats: 4 });
 		expect(rateKeysFor(SECRET, { ip: '2001:db8:1:2::1' }, 'mp3').map((k) => k.factor)).toEqual([1, 2]);
 		const perHour = BGM_DOWNLOAD_LIMITS.mp3.perHour;
 		const total = perHour * 2;
