@@ -1,11 +1,30 @@
 import { json, error } from '@sveltejs/kit';
 import { requireAuth } from '$lib/server/session';
 import { getShow, mutateShow, canPublish } from '$lib/server/store';
-import { tsunaguListenUrl, tsunaguRssUrl } from '$lib/server/tsunagu-hosting';
+import {
+	publicFeedUrl,
+	redactEmails,
+	tsunaguHosting,
+	tsunaguListenUrl,
+	tsunaguRssUrl,
+	userOwnerEmail
+} from '$lib/server/tsunagu-hosting';
+import { pushOwnerEmail } from '$lib/server/tsunaguSync';
+
+import { removeShow } from '$lib/server/accountDeletion';
 
 export const prerender = false;
 
-/** 番組詳細(オーナー+メンバー)。メンバー一覧はオーナーにのみ返す */
+/**
+ * 連絡先メールを番組のフィード(itunes:email)に出す形か。メールの形でない値は保存はできるが
+ * フィードには出さないので、アプリが「公開中/未公開」を表示できるように返す
+ * (Castopod へ実際に反映できたかまでは表さない。未反映なら tsunaguOwnerEmailPending が立つ)。
+ */
+function ownerEmailInFeed(show: { ownerEmail?: string }): boolean {
+	return userOwnerEmail(show.ownerEmail) !== null;
+}
+
+/** 番組詳細(オーナー+メンバー)。メンバー一覧・連絡先メールはオーナーにのみ返す */
 export async function GET({ request, params }) {
 	const sub = await requireAuth(request);
 	const show = await getShow(params.slug);
@@ -15,9 +34,12 @@ export async function GET({ request, params }) {
 	return json({
 		show: {
 			...show,
+			// 連絡先メールは所有者にだけ返す(招待されたメンバーには見せない)
+			ownerEmail: isOwner ? show.ownerEmail : undefined,
+			ownerEmailInFeed: ownerEmailInFeed(show),
 			members: isOwner ? (show.members ?? []) : undefined,
 			role: isOwner ? 'owner' : 'member',
-			feedURL: `https://humming-studio.com/feed/${show.slug}.xml`,
+			feedURL: publicFeedUrl(show),
 			// つなぐホスティングに紐付いている番組のみ、視聴ページ/RSSリンクを返す
 			...(show.tsunaguPodcastHandle
 				? {
@@ -37,6 +59,10 @@ export async function PATCH({ request, params }) {
 	if (existing.ownerSub !== sub) throw error(403, 'only the owner can edit the show');
 	const body = await request.json().catch(() => null);
 	if (!body) throw error(400, 'invalid body');
+	// 連絡先メールは前後の空白を除いて保存する。メールの形でない値も保存は通す
+	// (アプリは番組情報の保存に失敗しても理由を画面に出さないため、400 で断ると黙って全項目が
+	//  保存されないように見える)。その場合 Castopod には「アドレス無し」として送り、フィードには出さない。
+	if (typeof body.ownerEmail === 'string') body.ownerEmail = body.ownerEmail.trim();
 
 	const show = await mutateShow(params.slug, (s) => {
 		for (const key of [
@@ -46,18 +72,61 @@ export async function PATCH({ request, params }) {
 			'category',
 			'language',
 			'artworkURL',
-			'ownerEmail',
-			'tsunaguPodcastHandle'
+			'ownerEmail'
 		] as const) {
 			if (typeof body[key] === 'string') s[key] = body[key];
 		}
 		if (typeof body.explicit === 'boolean') s.explicit = body.explicit;
 		if (typeof body.radioKeizaiOptIn === 'boolean') s.radioKeizaiOptIn = body.radioKeizaiOptIn;
-		// つなぐホスティングとの紐付け(運営が発行した番組IDを番組オーナーが登録する)
-		if (typeof body.tsunaguPodcastId === 'number' && Number.isFinite(body.tsunaguPodcastId)) {
-			s.tsunaguPodcastId = body.tsunaguPodcastId;
-		}
+		// つなぐホスティングとの紐付け(tsunaguPodcastId / Handle)はここでは受け付けない。
+		// 番組は公開時に自動作成し、既存番組の紐付けは運営が admin API で行う
+		// (オーナーが任意の ID を入れられると、他人の番組にエピソードを送れてしまう)。
 		return s;
 	});
-	return json({ show });
+
+	// Castopod 側の番組情報も合わせる(ベストエフォート。失敗しても編集自体は成功)
+	let latest = show;
+	if (show?.tsunaguPodcastId && tsunaguHosting.configured()) {
+		const metaChanged = (['title', 'description', 'author'] as const).some(
+			(key) => typeof body[key] === 'string' && body[key] !== existing[key]
+		);
+		// 連絡先メールは、利用者が実際に変えたとき(または前回送れなかったとき)だけ送る。
+		// タイトルだけの変更で送ると、運営が Castopod で手作りして link した番組(Humming Studio 側は
+		// アドレス未設定)のアドレスを、予備のアドレス+非表示で上書きしてしまうため。
+		const emailChanged =
+			typeof body.ownerEmail === 'string' && body.ownerEmail !== (existing.ownerEmail ?? '');
+		const sendEmail = emailChanged || show.tsunaguOwnerEmailPending === true;
+		const meta = { title: show.title, description: show.description, author: show.author };
+		try {
+			if (sendEmail) {
+				// 失敗したら pushOwnerEmail が「未反映」の印を立て、次の保存・公開で送り直す
+				try {
+					await pushOwnerEmail(show, metaChanged ? meta : undefined);
+				} finally {
+					latest = (await getShow(params.slug)) ?? show; // 「未反映」の印の変化を応答に反映する
+				}
+			} else if (metaChanged) {
+				await tsunaguHosting.updatePodcast({ podcastId: show.tsunaguPodcastId, ...meta });
+			}
+		} catch (e) {
+			console.error(
+				`[tsunagu-hosting] podcast update failed for show=${params.slug}: ${redactEmails(e instanceof Error ? e.message : String(e))}`
+			);
+		}
+	}
+	return json({ show: latest && { ...latest, ownerEmailInFeed: ownerEmailInFeed(latest) } });
+}
+
+/**
+ * 番組を削除する(オーナーのみ)。エピソードの音声・文字起こし・アートワークと、提携先に送った回も消す。
+ * 取り消せない。提携先(Castopod)の番組そのものは残るので、運営が手作業で消す(ログに出す)。
+ */
+export async function DELETE({ request, params }) {
+	const sub = await requireAuth(request);
+	const show = await getShow(params.slug);
+	if (!show) throw error(404, 'show not found');
+	if (show.ownerSub !== sub) throw error(403, 'only the owner can delete this show');
+	const result = await removeShow(show);
+	for (const w of result.warnings) console.error(`[show-delete] ${w}`);
+	return json({ ok: true, filesDeleted: result.filesDeleted });
 }

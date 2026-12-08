@@ -30,7 +30,7 @@ export const MAC_PLANS: MacPlan[] = [
 			'番組をいくつでも作成・管理',
 			'テロップのスタイルや動画レイアウトのフル機能'
 		],
-		checkoutUrl: ''
+		checkoutUrl: 'https://buy.stripe.com/7sY8wO8oz6n43ET6ONeZ200'
 	},
 	{
 		id: 'pro',
@@ -41,11 +41,32 @@ export const MAC_PLANS: MacPlan[] = [
 		features: [
 			'Unlock の機能をすべて含む',
 			'クラウド文字起こし(月 360 分)',
-			'AI によるカット候補・トピック抽出・企画支援、生放送の予約'
+			'AI によるカット候補・トピック抽出・企画支援'
 		],
-		checkoutUrl: ''
+		checkoutUrl: 'https://buy.stripe.com/3cI7sKeMXfXE6R58WVeZ201'
 	}
 ];
 
-/** プライバシーポリシーに記載している窓口と同じ */
-export const MAC_PLANS_CONTACT = 'kawakami@tsunagu-hito.com';
+/**
+ * Pro 月額(Stripe の定期課金)。解放コードとは別の仕組みで、アプリにサインインした
+ * アカウントに付く。申込みはアプリのマイページから始める(誰の契約かをサーバーが
+ * 知る必要があるので、このページからは直接買えない)。
+ *
+ * enabled は、Stripe の本番の設定(価格・Webhook・環境変数)が済んでから true にする。
+ * false のあいだは、料金ページにも特商法の表記にも月額を出さない。
+ */
+export const MAC_MONTHLY = {
+	enabled: true,
+	name: 'Humming Studio Pro 月額',
+	price: '600円',
+	term: '1 か月ごとに自動更新(いつでも解約できます)',
+	summary: 'Pro を月ごとに。サインインしたアカウントに付くので、Mac を買い替えても引き継げます。',
+	features: [
+		'Pro の機能をすべて含む(Unlock の機能+クラウドの AI 機能)',
+		'同じアカウントでサインインした Mac で使える(iPhone・iPad との共有は、iPhone 版の次回アップデートで対応予定)',
+		'解約はアプリのマイページからいつでも'
+	]
+};
+
+/** Mac 版の解放コードの購入・問い合わせ窓口(特商法の表記・料金ページ・アプリ内の問い合わせ先で共通) */
+export const MAC_PLANS_CONTACT = 'info@tsunagu-hito.com';

@@ -9,8 +9,17 @@
 // 出力された決済リンクの URL を src/lib/macPlans.ts の checkoutUrl に入れる。
 // キーはファイルに書かず、環境変数で渡すこと。
 //
-// 価格は税込(tax_behavior: inclusive)。買い切りの決済で、サブスクリプションではない
-// (Pro も 1 年分の買い切り。自動更新はしない)。
+// 価格は税込(tax_behavior: inclusive)。解放コード(Unlock / Pro 1年)は買い切りの決済。
+//
+// --monthly を付けると、Pro 月額(定期課金 600円/月)の商品・価格と、通知を受ける
+// Webhook エンドポイントも用意する。月額は決済リンクではなく、アプリからサーバー経由で
+// 決済ページを開く(誰の契約かをサーバーが知る必要があるため)。
+//
+//   STRIPE_SECRET_KEY=... node scripts/stripe-setup-mac-plans.mjs --monthly --secret-file /path/to/whsec.txt [--live]
+//
+// Webhook の署名シークレットは作成時にしか取得できない。画面には出さず、--secret-file で
+// 指定したファイル(権限 600)に書く。それを Vercel の STRIPE_WEBHOOK_SECRET に入れる。
+// 制限付きキーには「Webhook エンドポイント」の書き込み権限も要る。
 const key = process.env.STRIPE_SECRET_KEY ?? '';
 const live = process.argv.includes('--live');
 // 通常のシークレットキー(sk_)と、権限を絞った制限付きキー(rk_)のどちらでも動く。
@@ -144,6 +153,67 @@ async function ensurePaymentLink(p, price) {
 	});
 }
 
+const MONTHLY = {
+	productId: 'hs_mac_pro_monthly',
+	lookupKey: 'hs_mac_pro_monthly_jpy',
+	name: 'Humming Studio Pro 月額',
+	description:
+		'1 か月ごとに自動更新。Unlock の機能に加えてクラウドの AI 機能。同じアカウントの iPhone・iPad でも利用できます。',
+	amount: 600
+};
+const WEBHOOK_URL = 'https://humming-studio.com/api/v1/webhooks/stripe';
+const WEBHOOK_EVENTS = [
+	'checkout.session.completed',
+	'customer.subscription.updated',
+	'customer.subscription.deleted'
+];
+
+async function ensureMonthlyPrice() {
+	try {
+		await stripe('GET', `/products/${MONTHLY.productId}`);
+	} catch (e) {
+		if (e.status !== 404) throw e;
+		await stripe('POST', '/products', {
+			id: MONTHLY.productId,
+			name: MONTHLY.name,
+			description: MONTHLY.description,
+			metadata: { plan: 'pro_monthly' }
+		});
+	}
+	const found = await stripe('GET', '/prices', { lookup_keys: { 0: MONTHLY.lookupKey }, limit: 1 });
+	if (found.data.length > 0) {
+		const price = found.data[0];
+		if (price.unit_amount !== MONTHLY.amount || price.recurring?.interval !== 'month') {
+			throw new Error(`${MONTHLY.lookupKey} が想定と違う内容で登録済みです(${price.unit_amount} ${price.recurring?.interval})`);
+		}
+		return price;
+	}
+	return stripe('POST', '/prices', {
+		product: MONTHLY.productId,
+		currency: 'jpy',
+		unit_amount: MONTHLY.amount,
+		tax_behavior: 'inclusive',
+		recurring: { interval: 'month' },
+		lookup_key: MONTHLY.lookupKey,
+		metadata: { plan: 'pro_monthly' }
+	});
+}
+
+async function ensureWebhook(secretFile) {
+	const list = await stripe('GET', '/webhook_endpoints', { limit: 100 });
+	const hit = list.data.find((w) => w.url === WEBHOOK_URL && w.status === 'enabled');
+	if (hit) return { endpoint: hit, created: false };
+	if (!secretFile) {
+		throw new Error('Webhook を新しく作ります。--secret-file <path> で署名シークレットの保存先を指定してください');
+	}
+	const params = { url: WEBHOOK_URL, description: 'Humming Studio Pro 月額' };
+	WEBHOOK_EVENTS.forEach((e, i) => (params[`enabled_events[${i}]`] = e));
+	const endpoint = await stripe('POST', '/webhook_endpoints', params);
+	const { writeFileSync } = await import('node:fs');
+	writeFileSync(secretFile, endpoint.secret, { mode: 0o600 });
+	return { endpoint, created: true };
+}
+
 console.log(live ? '== 本番環境 ==' : '== サンドボックス(テスト) ==');
 for (const p of PLANS) {
 	await ensureProduct(p);
@@ -152,3 +222,16 @@ for (const p of PLANS) {
 	console.log(`${p.plan.padEnd(6)}  ${p.amount.toLocaleString('ja-JP')}円(税込)  ${link.url}`);
 }
 console.log('上の URL を src/lib/macPlans.ts の checkoutUrl に入れてください。');
+
+if (process.argv.includes('--monthly')) {
+	const i = process.argv.indexOf('--secret-file');
+	const secretFile = i >= 0 ? process.argv[i + 1] : undefined;
+	const price = await ensureMonthlyPrice();
+	console.log(`monthly ${MONTHLY.amount}円(税込)/ 月  価格 ${price.id}(lookup_key: ${MONTHLY.lookupKey})`);
+	const { endpoint, created } = await ensureWebhook(secretFile);
+	console.log(
+		created
+			? `Webhook を作成しました: ${endpoint.url}(署名シークレットは ${secretFile} に保存。画面には出していません)`
+			: `Webhook は作成済みです: ${endpoint.url}(署名シークレットは作成時にしか取得できません)`
+	);
+}

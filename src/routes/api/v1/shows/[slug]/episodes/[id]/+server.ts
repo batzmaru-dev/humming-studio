@@ -1,4 +1,5 @@
 import { json, error } from '@sveltejs/kit';
+import { isOwnBlobURL } from '$lib/server/accountDeletionPlan';
 import { del } from '@vercel/blob';
 import { requireAuth } from '$lib/server/session';
 import { getShow, mutateShow, mutateUser, canPublish, type Episode } from '$lib/server/store';
@@ -71,6 +72,23 @@ export async function DELETE({ request, params }) {
 	if (!removed) throw error(404, 'episode not found');
 	const episode = removed;
 
+	// つなぐホスティング(Castopod)に送ってある回は、そちらからも消す。
+	// 失敗してもこちらの削除は成功として返すが、Castopod のフィードには残るのでログに出す
+	// (運営が Castopod の管理画面から消す)。
+	if (episode.tsunaguEpisodeId && tsunaguHosting.configured()) {
+		try {
+			await tsunaguHosting.deleteEpisode({
+				tsunaguEpisodeId: episode.tsunaguEpisodeId,
+				episodeId: episode.id
+			});
+		} catch (e) {
+			console.error(
+				`[tsunagu-hosting] episode delete failed for show=${params.slug} episode=${episode.id} tsunaguEpisodeId=${episode.tsunaguEpisodeId}:`,
+				e instanceof Error ? e.message : e
+			);
+		}
+	}
+
 	// RSS インポート由来のエピソードは外部音源参照なので、ストレージ計上も Blob 削除もしない。
 	// 計上先は公開時と同じく番組オーナー
 	if (!episode.external) {
@@ -83,6 +101,14 @@ export async function DELETE({ request, params }) {
 			await del(episode.audioURL);
 		} catch {
 			// Blob が既に無い場合は無視
+		}
+	}
+	// 文字起こし(VTT)も消す。以前は音声だけ消していて、文字起こしのファイルが残っていた
+	if (isOwnBlobURL(episode.transcriptURL)) {
+		try {
+			await del(episode.transcriptURL);
+		} catch {
+			// 既に無い場合は無視
 		}
 	}
 

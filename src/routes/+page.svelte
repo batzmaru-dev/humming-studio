@@ -1,11 +1,31 @@
 <script lang="ts">
 	import { reveal, stagger, parallax, stickyCTA } from '$lib/motion';
 	import { bd } from '$lib/budoux';
+	import { onMount } from 'svelte';
+	import { fetchLatestNews } from '$lib/latestNews';
 
 	// トップページ = Humming Studio ランディング(ライト/森のエディトリアル)。
 	// 共通レイアウトのダークなヘッダー/フッターはトップでは非表示(+layout.svelte)。
 
 	let { data } = $props();
+
+	// 「最新情報」はビルド時の焼き込みを出しておき、表示後に最新を引いて変わっていれば差し替える
+	// (Notion で公開・取り下げしてから再デプロイなしで数分で出る)。取れなければ焼き込みのまま。
+	// svelte-ignore state_referenced_locally
+	let news = $state(data.news);
+	// 差し替えたら一覧を作り直し、登場の動き(use:stagger)を新しい項目にもかけ直す
+	let newsVersion = $state(0);
+	onMount(() => {
+		let alive = true;
+		fetchLatestNews(news).then((next) => {
+			if (!alive || !next) return;
+			news = next;
+			newsVersion += 1;
+		});
+		return () => {
+			alive = false;
+		};
+	});
 
 	function formatNewsDate(iso: string) {
 		if (!iso) return '';
@@ -66,7 +86,7 @@
 		}
 	];
 
-	// 選べる UI デザイン(アプリのテーマ = 提携メディアの世界観)
+	// 選べる UI デザイン(GREEN / CANDY はアプリ独自の配色、KEIZAI は提携メディア「ラジオ経済」の世界観)
 	const themes = [
 		{
 			name: 'GREEN',
@@ -109,14 +129,16 @@
 	const STORE = 'https://apps.apple.com/jp/app/humming-studio/id6790151668';
 	// Vercel Blob(2GB規模・Whisperモデル同梱のためgit管理外。scripts/prepare-whisper-models.sh
 	// 参照。再アップロード時もパス固定(addRandomSuffix:false)のためURLは変わらない)
-	const MAC = 'https://iprukt1z2pyeb6bl.public.blob.vercel-storage.com/HummingStudio.dmg';
+	// 版番号つきの URL を指す(固定 URL の HummingStudio.dmg も同じ中身に置き換えてあるが、
+	// こちらはあとから中身が変わらないので、キャッシュで古い版が配られることがない)
+	const MAC = 'https://iprukt1z2pyeb6bl.public.blob.vercel-storage.com/HummingStudio-1.1.5-b124.dmg';
 </script>
 
 <svelte:head>
 	<title>Humming Studio - 文字で編集するポッドキャストスタジオ</title>
 	<meta
 		name="description"
-		content="録音・文字起こし・ブロック編集・配信までを iPad・iPhone・Mac で完結。iPhone をワイヤレスカメラにしたマルチカム収録、AI が作る BGM/SE のサウンドステッカーまで。文字で編集するポッドキャスト制作アプリ。"
+		content="録音・文字起こし・ブロック編集・配信までを iPad・iPhone・Mac で完結。iPhone をワイヤレスカメラにしたマルチカム収録まで。文字で編集するポッドキャスト制作アプリ。"
 	/>
 </svelte:head>
 
@@ -173,20 +195,22 @@
 		</div>
 	</header>
 
-	{#if data.news.length > 0}
+	{#if news.length > 0}
 	<section class="hs-section hs-news hs-news-top">
 		<div class="hs-wrap">
 			<div class="hs-sec-head" use:reveal>
 				<h2>{bd('最新情報')}</h2>
 			</div>
-			<div class="hs-news-list" use:stagger>
-				{#each data.news as item (item.id)}
-					<a href="/news/{item.slug}" class="hs-news-item">
-						<span class="hs-news-date">{formatNewsDate(item.date)}</span>
-						<span class="hs-news-title">{item.title}</span>
-					</a>
-				{/each}
-			</div>
+			{#key newsVersion}
+				<div class="hs-news-list" use:stagger>
+					{#each news as item (item.id)}
+						<a href="/news/{item.slug}" class="hs-news-item">
+							<span class="hs-news-date">{formatNewsDate(item.date)}</span>
+							<span class="hs-news-title">{item.title}</span>
+						</a>
+					{/each}
+				</div>
+			{/key}
 			<a href="/news" class="hs-news-more">お知らせ一覧を見る →</a>
 		</div>
 	</section>
@@ -414,7 +438,7 @@
 				{/each}
 			</div>
 			<p class="hs-theme-note">
-				{bd('GREEN は現行のデザイン。CANDY はポップな原宿系ラジオ、KEIZAI は')}
+				{bd('GREEN は現行のデザイン。CANDY はポップでかわいい配色、KEIZAI は')}
 				<a href="https://radio-keizai.com" target="_blank" rel="noopener">ラジオ経済</a>
 				{bd('の世界観をアプリに取り込みました。提携メディアに掲載されると、番組はより多くのリスナーへ届きます。')}
 			</p>
@@ -442,6 +466,11 @@
 				iPhone・iPad は App Store ／ Mac は直接ダウンロード(.dmg・macOS 14 以降)・ RSS
 				配信・既存番組の移行にも対応 ・ 合同会社ツナギビト
 			</p>
+			<p class="hs-cta-fine">
+				Mac 版 1.1.2 以前をお使いの方へ:
+				アプリ内のアップデートは途中で失敗します。上の「Mac 版をダウンロード」から新しい版を入手し、「アプリケーション」フォルダの
+				HummingStudio を置き換えてください(収録・編集済みのデータはそのまま残ります)。
+			</p>
 		</div>
 	</section>
 
@@ -453,6 +482,7 @@
 					<a href="#essence">考え方</a>
 					<a href="#screens">実際の画面</a>
 					<a href="/features">機能</a>
+					<a href="/bgm">BGM広場</a>
 					<a href="/terms">利用規約</a>
 					<a href="/privacy">プライバシー</a>
 					<a href="/takedown">削除対応</a>

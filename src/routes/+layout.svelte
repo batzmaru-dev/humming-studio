@@ -7,10 +7,10 @@
 	// Vercel Web Analytics(訪問数・ページ別・参照元などをダッシュボードで集計)
 	injectAnalytics();
 
-	// トップ & 各媒体専用LP(/candy /keizai)は独自の自前ヘッダー/フッターを使うため、
+	// トップ & 媒体専用LP(/keizai)は独自の自前ヘッダー/フッターを使うため、
 	// 共通のダークなヘッダー/フッターはこれらでは出さない。他ページは従来どおり。
 	const ownChrome = $derived(
-		['/', '/candy', '/keizai'].includes(page.url.pathname)
+		['/', '/keizai'].includes(page.url.pathname)
 	);
 </script>
 
@@ -27,14 +27,20 @@
 				<img src="/podblock-icon.png" alt="" class="h-7 w-7 rounded-md" />
 				Humming Studio
 			</a>
-			<div class="ml-auto flex items-center gap-4 text-sm sm:gap-5">
+			<!--
+				リンクは折り返さない(幅 640〜760px で「機能」「お知らせ」が 1 文字ずつ縦に割れていた)。
+				入りきらない幅では、フッターにもある利用規約・プライバシー・削除対応から先に隠す。
+				この 3 つは lg(1024px)から出す。md(768px)で出すと、ロゴ・ボタンと合わせて 838px になり横にはみ出す
+			-->
+			<div class="ml-auto flex items-center gap-4 text-sm whitespace-nowrap sm:gap-5">
 				<a href="/features" class="hidden text-surface-300 hover:text-surface-50 sm:inline">機能</a>
+				<a href="/bgm" class="hidden text-surface-300 hover:text-surface-50 sm:inline">BGM広場</a>
 				<a href="/news" class="hidden text-surface-300 hover:text-surface-50 sm:inline">お知らせ</a>
-				<a href="/terms" class="hidden text-surface-300 hover:text-surface-50 sm:inline">利用規約</a>
-				<a href="/privacy" class="hidden text-surface-300 hover:text-surface-50 sm:inline"
+				<a href="/terms" class="hidden text-surface-300 hover:text-surface-50 lg:inline">利用規約</a>
+				<a href="/privacy" class="hidden text-surface-300 hover:text-surface-50 lg:inline"
 					>プライバシー</a
 				>
-				<a href="/takedown" class="hidden text-surface-300 hover:text-surface-50 sm:inline"
+				<a href="/takedown" class="hidden text-surface-300 hover:text-surface-50 lg:inline"
 					>削除対応</a
 				>
 				<a
@@ -60,10 +66,12 @@
 				>運営: <a href="https://tsunagu-hito.com" class="anchor">合同会社ツナギビト</a></span
 			>
 			<a href="/features" class="hover:text-surface-200">機能</a>
+			<a href="/bgm" class="hover:text-surface-200">BGM広場</a>
 			<a href="/news" class="hover:text-surface-200">お知らせ</a>
 			<a href="/terms" class="hover:text-surface-200">利用規約</a>
 			<a href="/privacy" class="hover:text-surface-200">プライバシーポリシー</a>
 			<a href="/takedown" class="hover:text-surface-200">削除対応(権利者の方へ)</a>
+			<a href="/tokushoho" class="hover:text-surface-200">特定商取引法に基づく表記</a>
 			<span class="ml-auto">© 2026 tsunagibito LLC</span>
 		</div>
 	</footer>

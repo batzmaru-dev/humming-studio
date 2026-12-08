@@ -46,10 +46,21 @@ export interface Show {
 	/** フィードの itunes:owner に載せる連絡先(Spotify 等の所有確認メールが届く) */
 	ownerEmail?: string;
 	radioKeizaiOptIn: boolean;
-	/** つなぐホスティング(Castopod, podcast.radio-keizai.com)側のpodcast ID。運営が手動で番組を作成し、この値を発行する */
+	/** つなぐホスティング(Castopod, podcast.radio-keizai.com)側のpodcast ID。最初の公開時に自動作成して控える */
 	tsunaguPodcastId?: number;
 	/** つなぐホスティング側のhandle(@に続く識別子)。視聴ページ/RSSのURL組み立てに使う */
 	tsunaguPodcastHandle?: string;
+	/**
+	 * フィードの正本を Castopod に切り替えた時刻。これがある番組は /feed/<slug>.xml を
+	 * Castopod のフィードへ 301 転送する。既存エピソードを送り終えてから立てる。
+	 */
+	tsunaguFeedMigratedAt?: string;
+	/**
+	 * 連絡先メールの変更を Castopod へ送れていない(通信の失敗など)。立っている間は、
+	 * 次の番組情報の保存・エピソードの公開・運営の syncOwnerEmail で送り直す。
+	 * (とくにアドレスを消したのに公開フィードに残り続けるのを防ぐため)
+	 */
+	tsunaguOwnerEmailPending?: boolean;
 	createdAt: string;
 	episodes: Episode[];
 	/** チームメンバー(オーナー以外の sub)。エピソードの公開・削除ができる */
@@ -102,12 +113,15 @@ export interface User {
 	createdAt: string;
 	storageUsed: number;
 	shows: string[]; // slugs
-	/** 無料お試しの BGM/SE 生成を消費済みか(生涯 1 回) */
-	freeAudioGenUsed?: boolean;
 	/** 「声を守る」ボイスプロファイル(端末間で共有) */
 	voiceProfiles?: VoiceProfile[];
 	/** 生放送の放送者審査状態(初回のみ) */
 	broadcaster?: BroadcasterProfile;
+	/**
+	 * アカウント削除を申し込んだ日時(ISO8601)。あれば 30 日後に実際に消す(cron/account-purge)。
+	 * 猶予期間中は今までどおり使え、取り消すとこの値が消える。
+	 */
+	deletionRequestedAt?: string;
 }
 
 /** 生放送予約(Pro ユーザーが週 1 で 30 分枠を予約) */
@@ -139,10 +153,6 @@ export const LIMITS = {
 	bytesPerEpisode: 500 * 1024 * 1024, // 500MB
 	/** サブスク(Pro)のクラウド文字起こし上限(秒/月) */
 	transcriptionSecondsPerMonth: 360 * 60,
-	/** サブスク(Pro)の BGM/SE 生成上限(回/月) */
-	audioGenerationsPerMonth: 5,
-	/** 無料ユーザーが試せる BGM/SE 生成(生涯・合計) */
-	freeAudioGenerationsTotal: 1,
 	/** 生放送 1 枠の長さ(分) */
 	liveSlotMinutes: 30,
 	/** 予約を受け付ける先の日数(今日から) */
@@ -255,6 +265,79 @@ export async function mutateUser(
 	return mutateDoc<User>('users', 'sub', sub, mutator);
 }
 
+// --- アカウント削除 ---
+
+/** 削除を申し込む。すでに申込み済みなら、最初の申込みの日時を保つ(猶予を延ばさない) */
+export async function requestAccountDeletion(sub: string, now = new Date()): Promise<User> {
+	const updated = await mutateUser(sub, (user) => {
+		if (user.deletionRequestedAt) return null;
+		user.deletionRequestedAt = now.toISOString();
+		return user;
+	});
+	return updated as User;
+}
+
+/** 削除の申込みを取り消す */
+export async function cancelAccountDeletion(sub: string): Promise<User> {
+	const updated = await mutateUser(sub, (user) => {
+		if (!user.deletionRequestedAt) return null;
+		delete user.deletionRequestedAt;
+		return user;
+	});
+	return updated as User;
+}
+
+/** 削除を申し込んでいる利用者(猶予中のものも含む。消してよいかは呼び出し側で判定する) */
+export async function listUsersRequestingDeletion(): Promise<User[]> {
+	const rows = await query<{ doc: User }>(
+		"SELECT doc FROM users WHERE doc ? 'deletionRequestedAt' ORDER BY doc->>'deletionRequestedAt'"
+	);
+	return rows.map((r) => r.doc);
+}
+
+/** 番組の行と、その番組の招待コードを消す */
+export async function deleteShowRow(slug: string): Promise<void> {
+	await query('DELETE FROM invites WHERE slug = $1', [slug]);
+	await query('DELETE FROM shows WHERE slug = $1', [slug]);
+}
+
+/** 利用者の番組一覧から slug を取り除く(番組が消えた時・メンバーから外れた時) */
+export async function removeShowFromUser(sub: string, slug: string): Promise<void> {
+	await mutateDoc<User>('users', 'sub', sub, (user) => {
+		if (!user.shows.includes(slug)) return null;
+		user.shows = user.shows.filter((s) => s !== slug);
+		return user;
+	});
+}
+
+/** テーブルがあるか(entitlements と unlock_codes は、初めて使う時に作られるので無いことがある) */
+async function tableExists(name: string): Promise<boolean> {
+	const rows = await query<{ t: string | null }>('SELECT to_regclass($1) AS t', [name]);
+	return rows[0]?.t != null;
+}
+
+/**
+ * 利用者に結び付いた行を消す(番組とファイルは、先に呼び出し側で消しておく)。
+ * - プランの記録・利用量・放送の予約・アカウント情報は行ごと消す
+ * - 解放コードは、アカウントとの結び付きだけ外す(コードと端末の記録は残す。買い切りの権利は端末に付くため)
+ */
+export async function deleteUserRows(sub: string): Promise<Record<string, number>> {
+	const counts: Record<string, number> = {};
+	const run = async (label: string, sql: string) => {
+		const result = await pool().query(sql, [sub]);
+		counts[label] = result.rowCount ?? 0;
+	};
+	if (await tableExists('entitlements')) await run('entitlements', 'DELETE FROM entitlements WHERE sub = $1');
+	if (await tableExists('unlock_codes'))
+		await run('unlock_codes_unlinked', 'UPDATE unlock_codes SET sub = NULL WHERE sub = $1');
+	await run('ai_usage', 'DELETE FROM ai_usage WHERE sub = $1');
+	// BGM/SE の AI 生成は 2026-12 に終了し、この表に書く処理は無くなった。表を落とすまでは消す行を残す
+	await run('audio_gen_usage', 'DELETE FROM audio_gen_usage WHERE sub = $1');
+	await run('live_reservations', 'DELETE FROM live_reservations WHERE sub = $1');
+	await run('users', 'DELETE FROM users WHERE sub = $1');
+	return counts;
+}
+
 // --- Show ---
 
 export async function getShow(slug: string): Promise<Show | null> {
@@ -326,30 +409,6 @@ export async function getTranscriptionUsage(sub: string): Promise<number> {
 		[sub, month]
 	);
 	return Number(rows[0]?.seconds ?? 0);
-}
-
-// --- AI 使用量(BGM/SE 生成メータリング) ---
-
-/** 今月の生成回数 */
-export async function getAudioGenUsage(sub: string): Promise<number> {
-	const month = new Date().toISOString().slice(0, 7);
-	const rows = await query<{ count: number }>(
-		'SELECT count FROM audio_gen_usage WHERE sub = $1 AND month = $2',
-		[sub, month]
-	);
-	return Number(rows[0]?.count ?? 0);
-}
-
-/** 今月の生成回数を 1 加算して合計を返す(原子的 UPSERT) */
-export async function addAudioGenUsage(sub: string): Promise<number> {
-	const month = new Date().toISOString().slice(0, 7);
-	const rows = await query<{ count: number }>(
-		`INSERT INTO audio_gen_usage (sub, month, count) VALUES ($1, $2, 1)
-		 ON CONFLICT (sub, month) DO UPDATE SET count = audio_gen_usage.count + 1
-		 RETURNING count`,
-		[sub, month]
-	);
-	return Number(rows[0]?.count ?? 1);
 }
 
 // --- 生放送: 放送者オンボーディング(ユーザー doc 上の審査状態) ---
@@ -596,6 +655,7 @@ CREATE TABLE IF NOT EXISTS ai_usage (
 	seconds double precision NOT NULL DEFAULT 0,
 	PRIMARY KEY (sub, month)
 );
+-- BGM/SE の AI 生成(2026-12 終了)の利用量。もう書かない。本番の表を落とすのは別の判断(件数を確かめてから)
 CREATE TABLE IF NOT EXISTS audio_gen_usage (
 	sub   text NOT NULL,
 	month text NOT NULL,

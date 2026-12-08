@@ -1,4 +1,6 @@
 User-agent: *
 Allow: /
+# BGM の試聴・ダウンロードの口(期限つき URL の発行。回数制限あり)は巡回しない
+Disallow: /bgm/file
 
 Sitemap: https://humming-studio.com/sitemap.xml
