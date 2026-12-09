@@ -185,8 +185,14 @@ async function fetchBlob(url: string, timeoutMs = 60_000): Promise<Blob> {
  * 番組のアートワークを取ってきて、Castopod が受け付ける形(1400〜3000px の正方形 jpg / png)に整える。
  * 取れない・画像として読めない時は例外
  */
-export async function fetchCover(url: string): Promise<PreparedCover> {
-	return prepareCover(await fetchBlob(url));
+export async function fetchCover(url: string, format?: 'jpeg' | 'png'): Promise<PreparedCover> {
+	return prepareCover(await fetchBlob(url), { format });
+}
+
+/** Castopod のカバーの URL の拡張子から形式を決める(分からなければ undefined) */
+export function coverFormatOf(url: string | undefined | null): 'jpeg' | 'png' | undefined {
+	const ext = (url ?? '').split('?')[0].split('.').pop()?.toLowerCase();
+	return ext === 'png' ? 'png' : ext === 'jpg' || ext === 'jpeg' ? 'jpeg' : undefined;
 }
 
 /** Castopod の scheduled_publication_date 用(Y-m-d H:i、UTC) */
@@ -294,6 +300,10 @@ export const tsunaguHosting = {
 			throw e;
 		}
 	},
+
+	/** 番組の情報(今のカバーの URL など) */
+	getPodcast: async (podcastId: number): Promise<TsunaguPodcast> =>
+		th<TsunaguPodcast>(`/podcasts/${podcastId}`, { method: 'GET' }),
 
 	/**
 	 * 番組のタイトル・説明・発信者名・連絡先メール・カバーを Castopod 側にも反映する(送った項目だけ更新)。

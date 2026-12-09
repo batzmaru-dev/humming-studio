@@ -1,5 +1,5 @@
 import { getShow, mutateShow, type Episode, type Show } from '$lib/server/store';
-import { fetchCover, redactEmails, tsunaguHosting, type TsunaguPodcast } from '$lib/server/tsunagu-hosting';
+import { coverFormatOf, fetchCover, redactEmails, tsunaguHosting, type TsunaguPodcast } from '$lib/server/tsunagu-hosting';
 import { notifySlack } from '$lib/server/pro';
 
 // Humming Studio の番組・エピソードを つなぐホスティング(Castopod)へ送る手順をまとめる。
@@ -131,7 +131,15 @@ export async function pushCover(show: Show): Promise<{ sent: boolean; changed: s
 		return { sent: false, changed: null };
 	}
 	try {
-		const cover = await fetchCover(artworkURL);
+		// Castopod はカバーを差し替えても前の URL(拡張子)を使い続けるので、今のカバーと同じ形式で送る
+		// (拡張子と中身の形式を合わせる。取れなければ形式は任せる)
+		let format: 'jpeg' | 'png' | undefined;
+		try {
+			format = coverFormatOf((await tsunaguHosting.getPodcast(show.tsunaguPodcastId)).cover_url);
+		} catch (e) {
+			console.error(`[tsunagu-hosting] could not read current cover for show=${show.slug}: ${e instanceof Error ? e.message : String(e)}`);
+		}
+		const cover = await fetchCover(artworkURL, format);
 		if (cover.changed) console.log(`[tsunagu-hosting] cover adjusted for show=${show.slug}: ${cover.changed}`);
 		await tsunaguHosting.updatePodcast({ podcastId: show.tsunaguPodcastId, cover });
 		if (show.tsunaguCoverPending) {

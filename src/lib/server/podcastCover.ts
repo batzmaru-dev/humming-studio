@@ -10,6 +10,8 @@ import sharp from 'sharp';
 // - 1400px 未満は 1400px に拡大する(少しぼやけるが、既定のカバーに差し替わるよりよい)。3000px より大きい物は縮める
 // - 正方形でない物は、中央を正方形に切り抜く
 // - それ以外の形式(webp・heic 等)・CMYK・透明のある画像は jpg(sRGB)に直す
+// - format を指定した時は、その形式で送る(Castopod はカバーを差し替えても前の URL(拡張子)を使い続けるので、
+//   拡張子と中身の形式を合わせるため。Apple Podcasts は拡張子と形式が合っていることを求める)
 // 画像として読めない時は CoverUnusableError を投げる(呼び出し側が既定のカバーを使うか決める)
 
 export const COVER_MIN_PX = 1400;
@@ -31,7 +33,10 @@ export interface PreparedCover {
 	size: number;
 }
 
-export async function prepareCover(input: Blob | ArrayBuffer | Uint8Array): Promise<PreparedCover> {
+export async function prepareCover(
+	input: Blob | ArrayBuffer | Uint8Array,
+	opts: { format?: 'jpeg' | 'png' } = {}
+): Promise<PreparedCover> {
 	const buf =
 		input instanceof Blob
 			? Buffer.from(await input.arrayBuffer())
@@ -54,7 +59,8 @@ export async function prepareCover(input: Blob | ArrayBuffer | Uint8Array): Prom
 	const okSize = width === height && width >= COVER_MIN_PX && width <= COVER_MAX_PX;
 	const okColor = meta.space === 'srgb' || meta.space === 'b-w';
 	const okOrientation = (meta.orientation ?? 1) === 1;
-	if (okFormat && okSize && okColor && okOrientation) {
+	const want = opts.format;
+	if (okFormat && okSize && okColor && okOrientation && (!want || want === format)) {
 		return {
 			blob: new Blob([new Uint8Array(buf)], { type: format === 'png' ? 'image/png' : 'image/jpeg' }),
 			filename: format === 'png' ? 'cover.png' : 'cover.jpg',
@@ -67,19 +73,19 @@ export async function prepareCover(input: Blob | ArrayBuffer | Uint8Array): Prom
 	if (width !== height) reasons.push(`正方形でない(${width}×${height})ので中央を切り抜き`);
 	if (Math.min(width, height) < COVER_MIN_PX) reasons.push(`${Math.min(width, height)}px を ${side}px に拡大`);
 	if (Math.min(width, height) > COVER_MAX_PX) reasons.push(`${Math.min(width, height)}px を ${side}px に縮小`);
-	if (!okFormat) reasons.push(`${format ?? '不明'} を jpg に変換`);
+	const outFormat = want ?? 'jpeg';
+	if (!okFormat || (want && want !== format)) reasons.push(`${format ?? '不明'} を ${outFormat === 'png' ? 'png' : 'jpg'} に変換`);
 	if (!okColor) reasons.push(`${meta.space} を sRGB に変換`);
 	if (!okOrientation) reasons.push('向きを直した');
-	const out = await sharp(buf)
+	const pipeline = sharp(buf)
 		.rotate()
 		.resize(side, side, { fit: 'cover', position: 'centre', kernel: 'lanczos3' })
 		.flatten({ background: '#ffffff' }) // 透明な部分は白にする(jpg は透明を持てず、黒くなる配信先がある)
-		.toColourspace('srgb')
-		.jpeg({ quality: 90, mozjpeg: true })
-		.toBuffer();
+		.toColourspace('srgb');
+	const out = await (outFormat === 'png' ? pipeline.png({ compressionLevel: 9 }) : pipeline.jpeg({ quality: 90, mozjpeg: true })).toBuffer();
 	return {
-		blob: new Blob([new Uint8Array(out)], { type: 'image/jpeg' }),
-		filename: 'cover.jpg',
+		blob: new Blob([new Uint8Array(out)], { type: outFormat === 'png' ? 'image/png' : 'image/jpeg' }),
+		filename: outFormat === 'png' ? 'cover.png' : 'cover.jpg',
 		changed: reasons.join('・') || '形式を整えた',
 		size: side
 	};
