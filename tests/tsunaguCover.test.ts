@@ -57,6 +57,16 @@ describe('prepareCover(配信先が受け付ける形に整える)', () => {
 		expect([(await meta(small.blob)).width, (await meta(small.blob)).height]).toEqual([1400, 1400]);
 	});
 
+	test('形式を指定したら、その形式で送る(条件を満たしていても形式が違えば直す)', async () => {
+		const png = await prepareCover(new Uint8Array(await img(1254, 1254)), { format: 'png' });
+		expect([png.filename, png.blob.type, (await meta(png.blob)).format, (await meta(png.blob)).width]).toEqual(['cover.png', 'image/png', 'png', 1400]);
+		expect(png.changed).toContain('1254px を 1400px に拡大');
+		const jpgAsPng = await prepareCover(new Uint8Array(await img(1400, 1400, 'jpeg')), { format: 'png' });
+		expect(jpgAsPng.changed).toContain('jpeg を png に変換');
+		const same = await prepareCover(new Uint8Array(await img(1400, 1400)), { format: 'png' });
+		expect(same.changed).toBeNull();
+	});
+
 	test('webp などは jpg に直す', async () => {
 		const out = await prepareCover(new Uint8Array(await img(1500, 1500, 'webp')));
 		expect(out.changed).toContain('webp を jpg に変換');
@@ -79,6 +89,9 @@ let sent: Sent[] = [];
 let images: Record<string, Buffer | null> = {};
 /** Castopod を失敗させるときのステータス */
 let failWith: number | null = null;
+/** Castopod の今のカバーの URL(GET /podcasts/{id} が返す) */
+let currentCover = '';
+let gets = 0;
 
 async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
 	const url = String(input);
@@ -86,6 +99,10 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
 		const b = images[url];
 		if (!b) return new Response('not found', { status: 404 });
 		return new Response(new Blob([new Uint8Array(b)], { type: 'image/png' }));
+	}
+	if ((init?.method ?? 'GET') === 'GET') {
+		gets++;
+		return Response.json({ id: 7, handle: 'my_show', title: 't', feed_url: '', cover_url: currentCover });
 	}
 	const form = init?.body as FormData;
 	sent.push({ url, form });
@@ -147,6 +164,8 @@ async function status(run: () => Promise<Response>): Promise<number> {
 beforeEach(async () => {
 	sent = [];
 	failWith = null;
+	currentCover = '';
+	gets = 0;
 	images = { [DEFAULT_COVER]: await img(1400, 1400), [ART]: await img(1254, 1254), [ART2]: await img(2000, 2000, 'jpeg') };
 	env.TSUNAGU_HOSTING_BASE_URL = BASE;
 	env.TSUNAGU_HOSTING_USERNAME = 'test-user';
@@ -232,6 +251,26 @@ describe('番組情報の保存(PATCH)とカバー', () => {
 		await ensureTsunaguPodcast('linked');
 		expect(await coverOf(sent[0])).toMatchObject({ width: 2000 });
 		expect((await getShow('linked'))?.tsunaguCoverPending).toBeUndefined();
+	});
+});
+
+describe('カバーを差し替える時は、Castopod の今のカバーと同じ形式で送る', () => {
+	// Castopod はカバーを差し替えても前の URL(…/cover_feed.png など)を使い続ける。
+	// 2026-12-10 に本番で、.png の URL に jpg が入ったのを確認したため
+	test('今のカバーが .png なら png で送る', async () => {
+		currentCover = 'https://media.example.test/podcasts/nanka/cover.png';
+		await saveShow(show('nanka', { tsunaguPodcastId: 7, artworkURL: ART }));
+		await admin({ action: 'syncCover', slug: 'nanka' });
+		expect(gets).toBe(1);
+		expect(await coverOf(sent[0])).toEqual({ width: 1400, format: 'png', name: 'cover.png' });
+	});
+
+	test('今のカバーが .jpg なら jpg で送る(png の番組画像も変換する)', async () => {
+		currentCover = 'https://media.example.test/podcasts/nanka/cover.jpg';
+		images[ART] = await img(1500, 1500);
+		await saveShow(show('nanka', { tsunaguPodcastId: 7, artworkURL: ART }));
+		await admin({ action: 'syncCover', slug: 'nanka' });
+		expect(await coverOf(sent[0])).toEqual({ width: 1500, format: 'jpeg', name: 'cover.jpg' });
 	});
 });
 
