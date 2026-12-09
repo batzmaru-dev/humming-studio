@@ -1,4 +1,5 @@
 import { env } from '$env/dynamic/private';
+import { prepareCover, type PreparedCover } from './podcastCover';
 
 // Humming Studio → つなぐホスティング（Castopod / podcast.radio-keizai.com）。
 // 番組ホストは Castopod へのログインを一切意識しない設計（2026-08-24 決定）。
@@ -180,8 +181,12 @@ async function fetchBlob(url: string, timeoutMs = 60_000): Promise<Blob> {
 	return res.blob();
 }
 
-function coverFilename(blob: Blob): string {
-	return blob.type === 'image/png' ? 'cover.png' : 'cover.jpg';
+/**
+ * 番組のアートワークを取ってきて、Castopod が受け付ける形(1400〜3000px の正方形 jpg / png)に整える。
+ * 取れない・画像として読めない時は例外
+ */
+export async function fetchCover(url: string): Promise<PreparedCover> {
+	return prepareCover(await fetchBlob(url));
 }
 
 /** Castopod の scheduled_publication_date 用(Y-m-d H:i、UTC) */
@@ -198,7 +203,9 @@ export const tsunaguHosting = {
 	 * 番組を Castopod に作る。handle は slug から作り、既に使われていれば(409)
 	 * 末尾に _2, _3… を付けて取り直す。
 	 * カバーは Castopod の要件(1400px 以上の正方形 jpg/png)を満たさないと 400 になるので、
-	 * 番組のアートワークで弾かれたら既定のカバーで作り直す(番組を作れないよりよい)。
+	 * 番組のアートワークを先に整えて(小さい物は拡大・正方形でない物は中央を切り抜き。podcastCover.ts)送る。
+	 * アートワークが無い・取れない・それでも弾かれた時だけ既定のカバーで作る(番組を作れないよりよい)。
+	 * 既定のカバーで作った時は usedDefaultCover が true(後でアートワークを送り直せるよう、呼び出し側が覚える)
 	 */
 	createPodcast: async (params: {
 		slug: string;
@@ -207,7 +214,7 @@ export const tsunaguHosting = {
 		author: string;
 		ownerEmail?: string;
 		artworkURL?: string;
-	}): Promise<TsunaguPodcast> => {
+	}): Promise<TsunaguPodcast & { usedDefaultCover: boolean }> => {
 		const c = cfg();
 		if (!c) throw new Error('つなぐホスティングが未設定です');
 
@@ -216,16 +223,23 @@ export const tsunaguHosting = {
 		if (params.artworkURL) covers.push(params.artworkURL);
 		covers.push(DEFAULT_COVER_URL);
 
-		const attempt = async (owner: ReturnType<typeof ownerEmailFields>): Promise<TsunaguPodcast> => {
+		const attempt = async (
+			owner: ReturnType<typeof ownerEmailFields>
+		): Promise<TsunaguPodcast & { usedDefaultCover: boolean }> => {
 			let lastError: unknown;
 			for (const coverURL of covers) {
-				let cover: Blob;
+				const isDefault = coverURL === DEFAULT_COVER_URL;
+				let cover: PreparedCover;
 				try {
-					cover = await fetchBlob(coverURL);
+					cover = await fetchCover(coverURL);
 				} catch (e) {
 					lastError = e;
+					console.error(
+						`[tsunagu-hosting] cover unusable for slug=${params.slug} (${isDefault ? 'default' : 'show artwork'}): ${(e as Error)?.message ?? String(e)}`
+					);
 					continue;
 				}
+				if (cover.changed) console.log(`[tsunagu-hosting] cover adjusted for slug=${params.slug}: ${cover.changed}`);
 				for (let n = 1; n <= 5; n++) {
 					const suffix = n === 1 ? '' : `_${n}`;
 					const handle = base.slice(0, 32 - suffix.length) + suffix;
@@ -242,13 +256,17 @@ export const tsunaguHosting = {
 					form.set('owner_name', params.author || params.title);
 					// Castopod は publisher をフィードの itunes:author に出す。番組の発信者名を入れる
 					form.set('publisher', params.author || params.title);
-					form.set('cover', cover, coverFilename(cover));
+					form.set('cover', cover.blob, cover.filename);
 					try {
-						return await th<TsunaguPodcast>('/podcasts', {
+						const created = await th<TsunaguPodcast>('/podcasts', {
 							method: 'POST',
 							body: form,
 							timeoutMs: 120_000
 						});
+						if (isDefault && params.artworkURL) {
+							console.error(`[tsunagu-hosting] podcast created with the default cover (show artwork was not usable): slug=${params.slug}`);
+						}
+						return { ...created, usedDefaultCover: isDefault };
 					} catch (e) {
 						lastError = e;
 						if (e instanceof TsunaguHostingError && e.status === 409) continue; // handle 重複 → 次の候補
@@ -278,9 +296,10 @@ export const tsunaguHosting = {
 	},
 
 	/**
-	 * 番組のタイトル・説明・発信者名・連絡先メールを Castopod 側にも反映する(送った項目だけ更新)。
+	 * 番組のタイトル・説明・発信者名・連絡先メール・カバーを Castopod 側にも反映する(送った項目だけ更新)。
 	 * ownerEmail: undefined なら触らない。利用者のアドレスならそれをフィードに出す。
 	 * 空文字(またはメールの形でない値)なら予備のアドレスを入れてフィードには出さない。
+	 * cover: fetchCover で整えた画像。渡した時だけカバーを差し替える
 	 */
 	updatePodcast: async (params: {
 		podcastId: number;
@@ -288,6 +307,7 @@ export const tsunaguHosting = {
 		description?: string;
 		author?: string;
 		ownerEmail?: string;
+		cover?: PreparedCover;
 	}): Promise<TsunaguPodcast> => {
 		const c = cfg();
 		if (!c) throw new Error('つなぐホスティングが未設定です');
@@ -306,7 +326,13 @@ export const tsunaguHosting = {
 			form.set('owner_name', params.author);
 			form.set('publisher', params.author);
 		}
-		return th<TsunaguPodcast>(`/podcasts/${params.podcastId}`, { method: 'POST', body: form });
+		// 画像は最後に置く(大きな項目の後ろの項目を読み落とす FrankenPHP の不具合を避ける)
+		if (params.cover) form.set('cover', params.cover.blob, params.cover.filename);
+		return th<TsunaguPodcast>(`/podcasts/${params.podcastId}`, {
+			method: 'POST',
+			body: form,
+			timeoutMs: params.cover ? 120_000 : undefined
+		});
 	},
 
 	/**

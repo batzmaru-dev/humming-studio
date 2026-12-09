@@ -3,6 +3,7 @@
 // 利用者が自分で入れたアドレスだけをフィードに出し、入れていない番組は運営の予備アドレスを
 // owner_email に入れてもフィードには出さない。Castopod への通信は fetch を差し替えて中身だけ見る。
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import sharp from 'sharp';
 import {
 	FALLBACK_OWNER_EMAIL,
 	redactEmails,
@@ -18,6 +19,7 @@ import { env } from './shims/env';
 import { resetTestDb, testDb } from './shims/neon';
 
 const BASE = 'https://castopod.example.test';
+const COVER_PNG = await sharp({ create: { width: 1400, height: 1400, channels: 3, background: '#336699' } }).png().toBuffer();
 
 interface Sent {
 	url: string;
@@ -34,10 +36,10 @@ let rejectEmailOnCreate = false;
 
 function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
 	const url = String(input);
-	// カバー画像の取得
+	// カバー画像の取得(Castopod の条件を満たす 1400px の正方形 png)
 	if (!url.startsWith(BASE)) {
 		return Promise.resolve(
-			new Response(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }), {
+			new Response(new Blob([new Uint8Array(COVER_PNG)], { type: 'image/png' }), {
 				headers: { 'content-type': 'image/png' }
 			})
 		);

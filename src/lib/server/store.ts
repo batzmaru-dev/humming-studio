@@ -61,6 +61,11 @@ export interface Show {
 	 * (とくにアドレスを消したのに公開フィードに残り続けるのを防ぐため)
 	 */
 	tsunaguOwnerEmailPending?: boolean;
+	/**
+	 * 番組のアートワークを Castopod へ送れていない(通信の失敗・番組を既定のカバーで作った等)。
+	 * 立っている間は、次のエピソードの公開・運営の syncCover で送り直す。
+	 */
+	tsunaguCoverPending?: boolean;
 	createdAt: string;
 	episodes: Episode[];
 	/** チームメンバー(オーナー以外の sub)。エピソードの公開・削除ができる */
