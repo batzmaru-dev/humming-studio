@@ -7,7 +7,7 @@ import {
 	tsunaguHosting,
 	userOwnerEmail
 } from '$lib/server/tsunagu-hosting';
-import { pushOwnerEmail, syncPendingEpisodes } from '$lib/server/tsunaguSync';
+import { pushCover, pushOwnerEmail, syncPendingEpisodes } from '$lib/server/tsunaguSync';
 
 export const prerender = false;
 // sync は 200 秒で打ち切る作り(syncPendingEpisodes)、syncOwnerEmail の全番組も番組ごとに順に送るため
@@ -42,6 +42,11 @@ export const config = { maxDuration: 300 };
  *            ok は Castopod がフィードの設定を応答で確かめられたときだけ true(confirmed === inFeed)。
  *            confirmed が null なら Castopod 側のパッチが当たっていない(旧版は項目を黙って無視する)。
  *            直ったかは、実際の RSS に <itunes:email> があることも確かめる。
+ *        { action: "syncCover", slug }
+ *          → 番組のアートワークを Castopod のカバーに送り直す(1400px 未満は拡大・正方形でなければ中央を切り抜いて
+ *            から送る)。slug は必須(運営が Castopod で手作りして link した番組のカバーを、まとめて上書きしないため)。
+ *            アートワークの無い番組は何もしない(sent: false)。changed は整えた内容(そのまま送った時は null)。
+ *            直ったかは、実際の RSS の <itunes:image> の画像を開いて確かめる。
  */
 export async function GET({ request }: { request: Request }) {
 	if (!isAdmin(request)) throw error(401, 'unauthorized');
@@ -60,6 +65,7 @@ export async function GET({ request }: { request: Request }) {
 			tsunaguPodcastId: s.tsunaguPodcastId ?? null,
 			tsunaguPodcastHandle: s.tsunaguPodcastHandle ?? null,
 			tsunaguFeedMigratedAt: s.tsunaguFeedMigratedAt ?? null,
+			tsunaguCoverPending: s.tsunaguCoverPending === true,
 			feedURL: publicFeedUrl(s)
 		});
 	}
@@ -91,6 +97,17 @@ export async function POST({ request }: { request: Request }) {
 	if (!body || typeof body.slug !== 'string') throw error(400, 'slug is required');
 	const slug = body.slug;
 	if (!(await getShow(slug))) throw error(404, 'show not found');
+
+	if (body.action === 'syncCover') {
+		if (!tsunaguHosting.configured()) throw error(503, 'tsunagu hosting is not configured');
+		const show = (await getShow(slug))!;
+		if (!show.tsunaguPodcastId) throw error(409, 'show is not on tsunagu hosting');
+		try {
+			return json({ slug, ...(await pushCover(show)) });
+		} catch (e) {
+			throw error(502, e instanceof Error ? e.message : 'cover sync failed');
+		}
+	}
 
 	if (body.action === 'sync') {
 		if (!tsunaguHosting.configured()) throw error(503, 'tsunagu hosting is not configured');

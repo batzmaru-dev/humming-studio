@@ -29,6 +29,7 @@
     "@vercel/blob": "^2.6.1",
     "budoux": "^0.8.4",
     "fast-xml-parser": "^5.10.0",
-    "jose": "^6.2.3"
+    "jose": "^6.2.3",
+    "sharp": "0.35.5"
   }
 }

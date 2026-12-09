@@ -9,7 +9,7 @@ import {
 	tsunaguRssUrl,
 	userOwnerEmail
 } from '$lib/server/tsunagu-hosting';
-import { pushOwnerEmail } from '$lib/server/tsunaguSync';
+import { pushCover, pushOwnerEmail } from '$lib/server/tsunaguSync';
 
 import { removeShow } from '$lib/server/accountDeletion';
 
@@ -96,6 +96,11 @@ export async function PATCH({ request, params }) {
 		const emailChanged =
 			typeof body.ownerEmail === 'string' && body.ownerEmail !== (existing.ownerEmail ?? '');
 		const sendEmail = emailChanged || show.tsunaguOwnerEmailPending === true;
+		// アートワークは、利用者が実際に変えたとき(または前回送れなかったとき)だけ送る。
+		// 変えていない保存で送ると、運営が Castopod で手作りして link した番組のカバーを上書きしてしまうため
+		const artworkChanged =
+			typeof body.artworkURL === 'string' && body.artworkURL !== '' && body.artworkURL !== (existing.artworkURL ?? '');
+		const sendCover = artworkChanged || show.tsunaguCoverPending === true;
 		const meta = { title: show.title, description: show.description, author: show.author };
 		try {
 			if (sendEmail) {
@@ -112,6 +117,18 @@ export async function PATCH({ request, params }) {
 			console.error(
 				`[tsunagu-hosting] podcast update failed for show=${params.slug}: ${redactEmails(e instanceof Error ? e.message : String(e))}`
 			);
+		}
+		if (sendCover) {
+			// 失敗したら pushCover が「未反映」の印を立て、次の公開で送り直す
+			try {
+				await pushCover((await getShow(params.slug)) ?? show);
+			} catch (e) {
+				console.error(
+					`[tsunagu-hosting] cover update failed for show=${params.slug}: ${e instanceof Error ? e.message : String(e)}`
+				);
+			} finally {
+				latest = (await getShow(params.slug)) ?? latest;
+			}
 		}
 	}
 	return json({ show: latest && { ...latest, ownerEmailInFeed: ownerEmailInFeed(latest) } });

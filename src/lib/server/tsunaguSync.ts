@@ -1,5 +1,5 @@
 import { getShow, mutateShow, type Episode, type Show } from '$lib/server/store';
-import { redactEmails, tsunaguHosting, type TsunaguPodcast } from '$lib/server/tsunagu-hosting';
+import { fetchCover, redactEmails, tsunaguHosting, type TsunaguPodcast } from '$lib/server/tsunagu-hosting';
 import { notifySlack } from '$lib/server/pro';
 
 // Humming Studio の番組・エピソードを つなぐホスティング(Castopod)へ送る手順をまとめる。
@@ -33,7 +33,15 @@ export async function ensureTsunaguPodcast(slug: string): Promise<Show | null> {
 				);
 			}
 		}
-		return show;
+		// アートワークを送れていない番組も、公開のついでに送り直す(失敗しても公開は止めない)
+		if (show.tsunaguCoverPending) {
+			try {
+				await pushCover((await getShow(slug)) ?? show);
+			} catch (e) {
+				console.error(`[tsunagu-hosting] cover retry failed for show=${slug}: ${e instanceof Error ? e.message : String(e)}`);
+			}
+		}
+		return (await getShow(slug)) ?? show;
 	}
 
 	const podcast = await tsunaguHosting.createPodcast({
@@ -55,6 +63,8 @@ export async function ensureTsunaguPodcast(slug: string): Promise<Show | null> {
 		}
 		s.tsunaguPodcastId = podcast.id;
 		s.tsunaguPodcastHandle = podcast.handle;
+		// アートワークがあるのに既定のカバーで作った(取れない・読めない等)。次の公開・運営の syncCover で送り直す
+		if (podcast.usedDefaultCover && s.artworkURL) s.tsunaguCoverPending = true;
 		if (s.episodes.filter(syncable).length === 0) s.tsunaguFeedMigratedAt = new Date().toISOString();
 		return s;
 	});
@@ -95,6 +105,52 @@ export async function pushOwnerEmail(
 			});
 			await notifySlack(
 				`⚠️ 番組の連絡先メールを つなぐホスティング に反映できませんでした(show=${show.slug})。次の保存・公開で自動で送り直します。続く場合は admin API の syncOwnerEmail を slug 指定で実行してください。`
+			);
+		}
+		throw e;
+	}
+}
+
+/**
+ * 番組のアートワークを Castopod のカバーに送る(Castopod が受け付ける形に整えてから。podcastCover.ts)。
+ * アートワークが無い番組は何も送らない(Castopod のカバーはそのまま残す)。
+ * 成功したら「未反映」の印(tsunaguCoverPending)を消し、失敗したら印を立てて例外を投げ直す。
+ * 印を新しく立てたときだけ運営に Slack で知らせる。
+ */
+export async function pushCover(show: Show): Promise<{ sent: boolean; changed: string | null }> {
+	if (!show.tsunaguPodcastId) throw new Error('not linked to castopod');
+	const artworkURL = show.artworkURL;
+	if (!artworkURL) {
+		if (show.tsunaguCoverPending) {
+			await mutateShow(show.slug, (s) => {
+				if (!s.tsunaguCoverPending || s.artworkURL) return null;
+				delete s.tsunaguCoverPending;
+				return s;
+			});
+		}
+		return { sent: false, changed: null };
+	}
+	try {
+		const cover = await fetchCover(artworkURL);
+		if (cover.changed) console.log(`[tsunagu-hosting] cover adjusted for show=${show.slug}: ${cover.changed}`);
+		await tsunaguHosting.updatePodcast({ podcastId: show.tsunaguPodcastId, cover });
+		if (show.tsunaguCoverPending) {
+			await mutateShow(show.slug, (s) => {
+				// 送っている間に利用者がアートワークを変えていたら、印は残す(そちらの保存が送り直す)
+				if (!s.tsunaguCoverPending || s.artworkURL !== artworkURL) return null;
+				delete s.tsunaguCoverPending;
+				return s;
+			});
+		}
+		return { sent: true, changed: cover.changed };
+	} catch (e) {
+		if (!show.tsunaguCoverPending) {
+			await mutateShow(show.slug, (s) => {
+				s.tsunaguCoverPending = true;
+				return s;
+			});
+			await notifySlack(
+				`⚠️ 番組のアートワークを つなぐホスティング に反映できませんでした(show=${show.slug})。次の公開で自動で送り直します。続く場合は admin API の syncCover を slug 指定で実行してください。`
 			);
 		}
 		throw e;
