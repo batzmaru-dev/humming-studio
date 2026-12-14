@@ -31,6 +31,13 @@ export interface Episode {
 	external?: boolean;
 	/** つなぐホスティング(Castopod)側に同期済みの場合のエピソードID。編集時の更新先特定に使う */
 	tsunaguEpisodeId?: number;
+	/**
+	 * 公開の時に つなぐホスティング へ送れなかった(通信の失敗など)。立っている回だけを、次の公開と
+	 * 定期の送り直しで送る(印の無い未送信の回は、運営が Castopod の既存の回と突き合わせる物なので自動では送らない)。
+	 */
+	tsunaguSyncPending?: boolean;
+	/** 送り直しに失敗した回数。上限(TSUNAGU_SYNC_MAX_ATTEMPTS)に達したら自動では送らず、運営が見る */
+	tsunaguSyncAttempts?: number;
 }
 
 export interface Show {
@@ -66,6 +73,19 @@ export interface Show {
 	 * 立っている間は、次のエピソードの公開・運営の syncCover で送り直す。
 	 */
 	tsunaguCoverPending?: boolean;
+	/**
+	 * カテゴリ・言語・露骨な表現の有無の変更を Castopod へ送れていない(送れていない項目の名前)。
+	 * 立っている間は、次の番組情報の保存・エピソードの公開・定期の送り直しで送る。
+	 */
+	tsunaguMetaPending?: ('category' | 'language' | 'explicit')[];
+	/**
+	 * こちらでは消したが、Castopod からまだ消せていない回(通信の失敗など)。
+	 * tsunaguEpisodeId が無い物は「送った結果を受け取れていなかった回」で、エピソード ID(slug)で探して消す。
+	 * 消せるまで定期の送り直しで試す(配信先に残り続けるのを防ぐ)。
+	 */
+	tsunaguPendingDeletes?: { tsunaguEpisodeId?: number; episodeId: string }[];
+	/** 回の送信の失敗を運営に知らせた時刻(同じ失敗で何度も知らせないため) */
+	tsunaguSyncFailedAt?: string;
 	createdAt: string;
 	episodes: Episode[];
 	/** チームメンバー(オーナー以外の sub)。エピソードの公開・削除ができる */

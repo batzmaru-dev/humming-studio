@@ -2,9 +2,18 @@ import { json, error } from '@sveltejs/kit';
 import { requireAuth } from '$lib/server/session';
 import { getShow, mutateShow, mutateUser, canPublish, LIMITS, type Episode } from '$lib/server/store';
 import { tsunaguHosting } from '$lib/server/tsunagu-hosting';
-import { ensureTsunaguPodcast, syncEpisode } from '$lib/server/tsunaguSync';
+import {
+	ensureTsunaguPodcast,
+	needsTsunaguRetry,
+	reportSyncFailure,
+	retryTsunaguPending,
+	syncEpisode
+} from '$lib/server/tsunaguSync';
 
 export const prerender = false;
+// Castopod が音声を取りに行くのを待つ(作成 280 秒 + 公開)。既定の時間では途中で切れて、
+// 「作成は済んだが公開されていない回」が残ることがある
+export const config = { maxDuration: 300 };
 
 class StorageLimitError extends Error {}
 
@@ -68,6 +77,11 @@ export async function POST({ request, params }) {
 		...(transcriptType ? { transcriptType } : {}),
 		status: 'published'
 	};
+	// つなぐホスティングへ送る番組の回は、送る前に「まだ送れていない」印を付けておき、送れたら消す。
+	// 送っている途中で関数が打ち切られても印が残り、定期の送り直しが拾う(黙って配信先に出ないままにしない)
+	const sendToTsunagu = show.radioKeizaiOptIn && tsunaguHosting.configured();
+	if (sendToTsunagu) episode.tsunaguSyncPending = true;
+	const startedAt = Date.now();
 
 	const updated = await mutateShow(params.slug, (s) => {
 		s.episodes.push(episode);
@@ -87,17 +101,25 @@ export async function POST({ request, params }) {
 	// オフの番組は送らない(掲載は番組ごとに選べる。規約第5条)。フィードは従来どおりこちらで配信する。Humming Studio 側の保存は上の mutateShow で済んでいるので、
 	// ここが失敗してもレスポンスは失敗にしない(未送信のエピソードは運営が
 	// admin API の sync で送り直せる)。
-	if (show.radioKeizaiOptIn && tsunaguHosting.configured()) {
+	if (sendToTsunagu) {
 		try {
 			const linked = await ensureTsunaguPodcast(params.slug);
-			if (linked?.tsunaguPodcastId) await syncEpisode(params.slug, linked.tsunaguPodcastId, episode);
+			if (!linked?.tsunaguPodcastId) throw new Error('番組を つなぐホスティング に作れませんでした');
+			await syncEpisode(params.slug, linked.tsunaguPodcastId, episode, 220_000);
+			// 前に送れなかった回などが残っていれば、時間に余裕がある時だけここで送り直す(無ければ定期の送り直しが送る)
+			if (Date.now() - startedAt < 60_000 && needsTsunaguRetry((await getShow(params.slug)) ?? show)) {
+				await retryTsunaguPending(params.slug, 150_000);
+			}
 		} catch (e) {
-			console.error(
-				`[tsunagu-hosting] episode sync failed for show=${params.slug} episode=${episode.id}:`,
-				e instanceof Error ? e.message : e
-			);
+			const detail = e instanceof Error ? e.message : String(e);
+			console.error(`[tsunagu-hosting] episode sync failed for show=${params.slug} episode=${episode.id}:`, detail);
+			// 黙って消さない: 印は付いたままなので定期の送り直しが送る。運営にも知らせる
+			// (フィードの正本が Castopod の番組では、送れるまで配信先に出ない)
+			await reportSyncFailure(params.slug, `episode=${episode.id}: ${detail}`).catch(() => {});
 		}
 	}
 
-	return json({ episode }, { status: 201 });
+	// 応答には、送った後の状態(つなぐホスティングの ID・印)を載せる
+	const saved = (await getShow(params.slug))?.episodes.find((e) => e.id === episode.id) ?? episode;
+	return json({ episode: saved }, { status: 201 });
 }

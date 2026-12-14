@@ -1,0 +1,397 @@
+// Humming Studio と つなぐホスティング(Castopod)のあいだで、黙って失われていた物の確認(2026-12-15)。
+// - カテゴリ・言語・露骨な表現の有無が Castopod に届かず、配信先では常に Arts / ja / なし になっていた
+// - 公開した回を送れなかった時、ログに出すだけで誰にも知らせず、送り直しもしなかった
+// - 「作成は済んだが公開の手前で落ちた」回が、送り直すたびに 409 で永久に詰まった
+// - 消した回を Castopod から消せなかった時、配信先に残り続けた
+// - チャプターが Castopod のフィードに出なかった
+// Castopod への通信は fetch を差し替えて中身だけ見る。
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import sharp from 'sharp';
+import { chapterLines, chaptersJson, hasTimestamps, notesWithChapters } from '$lib/podcastChapters';
+import { TSUNAGU_SYNC_MAX_ATTEMPTS, needsTsunaguRetry, retryTsunaguPending } from '$lib/server/tsunaguSync';
+import { planShowRemoval } from '$lib/server/accountDeletionPlan';
+import { SCHEMA_SQL, getShow, saveShow, type Episode, type Show } from '$lib/server/store';
+import { issueSession } from '$lib/server/session';
+import { PATCH as showPATCH } from '../src/routes/api/v1/shows/[slug]/+server';
+import { POST as publishPOST } from '../src/routes/api/v1/shows/[slug]/episodes/+server';
+import { DELETE as episodeDELETE, PATCH as episodePATCH } from '../src/routes/api/v1/shows/[slug]/episodes/[id]/+server';
+import { GET as chaptersGET } from '../src/routes/feed/[slug]/chapters/[file]/+server';
+import { GET as cronGET } from '../src/routes/api/v1/cron/tsunagu-retry/+server';
+import { POST as adminPOST } from '../src/routes/api/v1/admin/tsunagu/+server';
+import { env } from './shims/env';
+import { resetTestDb, testDb } from './shims/neon';
+
+vi.setConfig({ testTimeout: 30_000 });
+
+const BASE = 'https://castopod.example.test';
+const SLACK = 'https://hooks.slack.example.test/x';
+const COVER = await sharp({ create: { width: 1400, height: 1400, channels: 3, background: '#336699' } }).png().toBuffer();
+
+interface Sent {
+	method: string;
+	path: string;
+	form: URLSearchParams | FormData | null;
+}
+let sent: Sent[] = [];
+let slack: string[] = [];
+/** パスの正規表現 → 応答のステータス(1 回だけ / ずっと) */
+let fail: { re: RegExp; status: number; times: number }[] = [];
+/** Castopod に「作成済み・未公開」で残っている回(slug → id) */
+let leftover: Record<string, number> = {};
+let nextEpisodeId = 100;
+
+async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+	const url = String(input);
+	if (url === SLACK) {
+		slack.push(JSON.parse(String(init?.body)).text);
+		return new Response('ok');
+	}
+	if (!url.startsWith(BASE)) return new Response(new Blob([new Uint8Array(COVER)], { type: 'image/png' }));
+	const method = init?.method ?? 'GET';
+	const path = url.slice(`${BASE}/api/rest/v1`.length);
+	const form = (init?.body as URLSearchParams | FormData | undefined) ?? null;
+	sent.push({ method, path, form });
+	const f = fail.find((x) => x.re.test(`${method} ${path}`) && x.times > 0);
+	if (f) {
+		f.times--;
+		return new Response('boom', { status: f.status });
+	}
+	if (method === 'GET' && path.startsWith('/episodes?')) {
+		return Response.json(Object.entries(leftover).map(([slug, id]) => ({ id, slug, title: 't', audio_url: '', cover_url: '' })));
+	}
+	if (method === 'POST' && path === '/episodes') {
+		const slug = String(form!.get('slug'));
+		if (leftover[slug]) return new Response('An episode with the same slug already exists in this podcast.', { status: 409 });
+		return Response.json({ id: nextEpisodeId++, slug, title: 't', audio_url: '', cover_url: '' });
+	}
+	if (method === 'POST' && /^\/episodes\/\d+\/publish$/.test(path)) {
+		return Response.json({ id: Number(path.split('/')[2]), slug: 's', title: 't', audio_url: '', cover_url: '' });
+	}
+	return Response.json({ id: 7, handle: 'my_show', title: 't', feed_url: '', cover_url: '' });
+}
+
+const ep = (id: string, extra: Partial<Episode> = {}): Episode => ({
+	id, title: `回 ${id}`, notes: 'ノート', audioURL: `https://blob.example.test/audio/${id}.m4a`, bytes: 1000,
+	durationSec: 600, mimeType: 'audio/mp4', pubDate: '2026-12-01T00:00:00.000Z', chapters: [], status: 'published', ...extra
+});
+function show(slug: string, extra: Partial<Show> = {}): Show {
+	return {
+		slug, ownerSub: 'owner', title: '番組', description: '説明', author: '発信者', category: 'Society & Culture',
+		language: 'ja', explicit: false, radioKeizaiOptIn: true, createdAt: '2026-11-01T00:00:00.000Z', episodes: [], ...extra
+	};
+}
+async function call(handler: (e: never) => Promise<Response>, method: string, path: string, params: Record<string, string>, body?: unknown) {
+	const token = await issueSession('owner');
+	const request = new Request(`https://example.test${path}`, {
+		method,
+		headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+		body: body === undefined ? undefined : JSON.stringify(body)
+	});
+	return handler({ request, params, url: new URL(request.url) } as never);
+}
+const publish = (slug: string, body: Record<string, unknown> = {}) =>
+	call(publishPOST as never, 'POST', `/api/v1/shows/${slug}/episodes`, { slug }, {
+		title: '新しい回', notes: 'ノート', audioURL: 'https://blob.example.test/audio/new.m4a', bytes: 1000, durationSec: 60, mimeType: 'audio/mp4', ...body
+	});
+const posts = (re: RegExp) => sent.filter((s) => re.test(`${s.method} ${s.path}`));
+
+beforeEach(async () => {
+	sent = [];
+	slack = [];
+	fail = [];
+	leftover = {};
+	nextEpisodeId = 100;
+	env.TSUNAGU_HOSTING_BASE_URL = BASE;
+	env.TSUNAGU_HOSTING_USERNAME = 'test-user';
+	env.TSUNAGU_HOSTING_PASSWORD = 'test-password';
+	env.TSUNAGU_HOSTING_USER_ID = '1';
+	env.SESSION_SECRET = 'test-session-secret';
+	env.SLACK_WEBHOOK_URL = SLACK;
+	env.ADMIN_TOKEN = 'admin-secret';
+	env.CRON_SECRET = 'cron-secret';
+	vi.stubGlobal('fetch', vi.fn(fakeFetch));
+	vi.spyOn(console, 'error').mockImplementation(() => {});
+	await resetTestDb();
+	await testDb().exec(SCHEMA_SQL);
+});
+afterEach(() => {
+	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
+	for (const k of ['TSUNAGU_HOSTING_BASE_URL', 'TSUNAGU_HOSTING_USERNAME', 'TSUNAGU_HOSTING_PASSWORD', 'TSUNAGU_HOSTING_USER_ID', 'SLACK_WEBHOOK_URL', 'ADMIN_TOKEN', 'CRON_SECRET'])
+		delete env[k];
+});
+
+describe('チャプターを配信先へ届ける形', () => {
+	const three = [{ start: 0, title: 'はじめに' }, { start: 95.4, title: '本題' }, { start: 610, title: 'おわりに' }];
+
+	test('説明文のタイムスタンプ: 0 秒から始まる 3 つ以上のチャプターを 1 行 1 件で足す', () => {
+		expect(chapterLines(three)).toBe('00:00 はじめに\n01:35 本題\n10:10 おわりに');
+		// 説明文に足す時は、Markdown の改行(行末の空白 2 つ)で 1 行 1 件のまま出させる
+		expect(notesWithChapters('ノート', three)).toBe('ノート\n\n00:00 はじめに  \n01:35 本題  \n10:10 おわりに');
+		expect(notesWithChapters('', three)).toBe('00:00 はじめに  \n01:35 本題  \n10:10 おわりに');
+		// 題名の記号は Markdown として解釈させない
+		expect(notesWithChapters('', [{ start: 0, title: '*強調* と _下線_' }, ...three.slice(1)])).toContain('00:00 \\*強調\\* と \\_下線\\_  \n');
+		expect(chapterLines([...three, { start: 3700, title: '延長' }])).toContain('01:01:40 延長');
+	});
+
+	test('条件を満たさない時は足さない(2 つ以下・最初が 0 秒でない)', () => {
+		expect(chapterLines(three.slice(0, 2))).toBeNull();
+		expect(chapterLines([{ start: 30, title: 'a' }, { start: 60, title: 'b' }, { start: 90, title: 'c' }])).toBeNull();
+		expect(notesWithChapters('ノート', three.slice(0, 2))).toBe('ノート');
+	});
+
+	test('ショーノートに既にタイムスタンプがある回には重ねて足さない', () => {
+		const notes = '00:00:00 自己紹介 00:00:34 韓国文化の紹介 00:01:57 書店の紹介';
+		expect(hasTimestamps(notes)).toBe(true);
+		expect(notesWithChapters(notes, three)).toBe(notes);
+		expect(hasTimestamps('12:30 に集合して 14:00 に解散')).toBe(false);
+	});
+
+	test('podcast:chapters の JSON', () => {
+		expect(chaptersJson(three)).toEqual({
+			version: '1.2.0',
+			chapters: [{ startTime: 0, title: 'はじめに' }, { startTime: 95.4, title: '本題' }, { startTime: 610, title: 'おわりに' }]
+		});
+		expect(chaptersJson([])).toBeNull();
+		expect(chaptersJson([{ start: -1, title: 'x' }, { start: 3, title: '  ' }])).toBeNull();
+	});
+
+	test('GET /feed/<slug>/chapters/<id>.json は公開中の回のチャプターだけを返す', async () => {
+		await saveShow(show('s1', { episodes: [ep('e1', { chapters: three }), ep('e2'), ep('e3', { chapters: three, status: 'takedown' })] }));
+		const res = await chaptersGET({ params: { slug: 's1', file: 'e1.json' } } as never);
+		expect(res.headers.get('content-type')).toContain('application/json+chapters');
+		expect((await res.json()).chapters).toHaveLength(3);
+		for (const file of ['e2.json', 'e3.json', 'nope.json', 'e1.txt']) {
+			await expect(chaptersGET({ params: { slug: 's1', file } } as never)).rejects.toMatchObject({ status: 404 });
+		}
+	});
+});
+
+describe('公開: 回とチャプター・番組の設定を Castopod へ送る', () => {
+	test('新しい番組は、カテゴリ・言語・露骨な表現の有無を付けて作る', async () => {
+		await saveShow(show('s1', { category: 'Business', language: 'en', explicit: true }));
+		expect((await publish('s1')).status).toBe(201);
+		const create = posts(/^POST \/podcasts$/)[0].form as FormData;
+		expect([create.get('category'), create.get('language'), create.get('explicit')]).toEqual(['Business', 'en', 'yes']);
+		const keys = [...create.keys()];
+		expect(keys.indexOf('category')).toBeLessThan(keys.indexOf('title')); // 日本語の長い値より前
+	});
+
+	test('チャプターのある回は、説明文にタイムスタンプを足し、チャプターの URL も送る', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show' }));
+		const chapters = [{ start: 0, title: 'a' }, { start: 60, title: 'b' }, { start: 120, title: 'c' }];
+		const res = await publish('s1', { chapters });
+		const id = (await res.json()).episode.id;
+		const create = posts(/^POST \/episodes$/)[0].form as URLSearchParams;
+		expect(create.get('description')).toBe('ノート\n\n00:00 a  \n01:00 b  \n02:00 c');
+		expect(create.get('chapters-choice')).toBe('remote-url');
+		expect(create.get('chapters_remote_url')).toBe(`https://humming-studio.com/feed/s1/chapters/${id}.json`);
+		// こちらに保存するショーノートは書き換えない
+		expect((await getShow('s1'))?.episodes[0].notes).toBe('ノート');
+	});
+
+	test('チャプターの無い回は、チャプターの項目を送らない', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		await publish('s1');
+		const create = posts(/^POST \/episodes$/)[0].form as URLSearchParams;
+		expect(create.get('description')).toBe('ノート');
+		expect(create.has('chapters_remote_url')).toBe(false);
+	});
+});
+
+describe('回を送れなかった時', () => {
+	test('公開は成功として返し、回に印を付けて運営に知らせる(黙って消さない)', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		fail.push({ re: /^POST \/episodes$/, status: 500, times: 1 });
+		expect((await publish('s1')).status).toBe(201);
+		const s = await getShow('s1');
+		expect(s?.episodes[0]).toMatchObject({ tsunaguSyncPending: true });
+		expect(s?.episodes[0].tsunaguEpisodeId).toBeUndefined();
+		expect(slack).toHaveLength(1);
+		expect(slack[0]).toContain('送れませんでした');
+		expect(needsTsunaguRetry(s!)).toBe(true);
+	});
+
+	test('送っている途中で関数が打ち切られても、印が残る(送る前に付けて、送れたら消す)', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		let seen: boolean | undefined;
+		const real = fakeFetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			if (String(input).endsWith('/episodes') && init?.method === 'POST') seen = (await getShow('s1'))?.episodes[0].tsunaguSyncPending;
+			return real(input, init);
+		}));
+		const res = await publish('s1');
+		expect(seen).toBe(true); // Castopod へ送っている時点で、もう印が保存されている
+		expect((await res.json()).episode.tsunaguSyncPending).toBeUndefined();
+		expect((await getShow('s1'))?.episodes[0]).toMatchObject({ tsunaguEpisodeId: 100 });
+	});
+
+	test('次の公開のついでに、前に送れなかった回も送る', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('old', { tsunaguSyncPending: true })] }));
+		await publish('s1');
+		const slugs = posts(/^POST \/episodes$/).map((s) => (s.form as URLSearchParams).get('slug'));
+		expect(slugs).toContain('old');
+		expect(slugs).toHaveLength(2);
+		const s = await getShow('s1');
+		expect(s?.episodes.every((e) => e.tsunaguEpisodeId && !e.tsunaguSyncPending)).toBe(true);
+	});
+
+	test('定期の送り直し(cron)が、印のある回だけを送る。印の無い未送信の回は送らない', async () => {
+		// 印の無い未送信の回 = 運営が Castopod の既存の回と突き合わせる物(RSS インポートの写しなど)。自動で送ると二重になる
+		await saveShow(show('linked', { tsunaguPodcastId: 7, episodes: [ep('copy1'), ep('copy2')] }));
+		await saveShow(show('failed', { tsunaguPodcastId: 8, episodes: [ep('f1', { tsunaguSyncPending: true }), ep('ok', { tsunaguEpisodeId: 5 })] }));
+		await saveShow(show('optout', { tsunaguPodcastId: 9, radioKeizaiOptIn: false, episodes: [ep('x', { tsunaguSyncPending: true })] }));
+		const req = (qs = '') => ({ request: new Request(`https://example.test/c${qs}`, { headers: { authorization: 'Bearer cron-secret' } }), url: new URL(`https://example.test/c${qs}`) }) as never;
+		expect((await (await cronGET(req('?dry=1'))).json()).targets).toEqual(['failed']);
+		expect(sent).toHaveLength(0);
+		const out = await (await cronGET(req())).json();
+		expect(out.results).toEqual([{ slug: 'failed', synced: 1, remaining: 0, failed: false }]);
+		expect(posts(/^POST \/episodes$/).map((s) => (s.form as URLSearchParams).get('slug'))).toEqual(['f1']);
+		expect(slack).toHaveLength(0);
+		await expect(cronGET({ request: new Request('https://example.test/c'), url: new URL('https://example.test/c') } as never)).rejects.toMatchObject({ status: 401 });
+	});
+
+	test('「作成は済んだが公開されていない回」(409)は、残っている回を探して公開から続ける', async () => {
+		leftover = { stuck: 55 };
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('stuck', { tsunaguSyncPending: true })] }));
+		const r = await retryTsunaguPending('s1');
+		expect(r).toMatchObject({ synced: 1, remaining: 0, gaveUp: 0, errors: [] });
+		expect(posts(/^POST \/episodes\/55\/publish$/)).toHaveLength(1);
+		expect((await getShow('s1'))?.episodes[0]).toMatchObject({ tsunaguEpisodeId: 55 });
+	});
+
+	test('既に公開済み(公開が 409)なら、送信済みとして扱う', async () => {
+		leftover = { stuck: 55 };
+		fail.push({ re: /^POST \/episodes\/55\/publish$/, status: 409, times: 1 });
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('stuck', { tsunaguSyncPending: true })] }));
+		expect((await retryTsunaguPending('s1')).synced).toBe(1);
+		expect((await getShow('s1'))?.episodes[0].tsunaguEpisodeId).toBe(55);
+	});
+
+	test('送れないままなら、定期の送り直しが運営に知らせる。同じ番組の公開時の知らせは 6 時間に 1 回', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		fail.push({ re: /^POST \/episodes$/, status: 500, times: 99 });
+		await publish('s1');
+		await publish('s1');
+		expect(slack.filter((t) => t.includes('送れませんでした'))).toHaveLength(1);
+		const req = { request: new Request('https://example.test/c', { headers: { authorization: 'Bearer cron-secret' } }), url: new URL('https://example.test/c') } as never;
+		const out = await (await cronGET(req)).json();
+		expect(out.results[0]).toMatchObject({ slug: 's1', synced: 0, failed: true });
+		expect(slack.at(-1)).toContain('まだ送れていない番組');
+	});
+});
+
+describe('何度送っても通らない回', () => {
+	test('上限の回数で自動の送り直しをやめ、運営に 1 回知らせる。後ろの回は止めない', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [
+			ep('bad', { tsunaguSyncPending: true, pubDate: '2026-12-01T00:00:00.000Z' }),
+			ep('good', { tsunaguSyncPending: true, pubDate: '2026-12-02T00:00:00.000Z' })
+		] }));
+		const real = fakeFetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const body = init?.body as URLSearchParams | undefined;
+			if (String(input).endsWith('/episodes') && body?.get?.('slug') === 'bad') return new Response('audio not found', { status: 400 });
+			return real(input, init);
+		}));
+		const first = await retryTsunaguPending('s1');
+		expect(first).toMatchObject({ synced: 1, remaining: 1, gaveUp: 0 }); // good は送れた
+		for (let i = 1; i < TSUNAGU_SYNC_MAX_ATTEMPTS; i++) await retryTsunaguPending('s1');
+		const s = await getShow('s1');
+		expect(s?.episodes.find((e) => e.id === 'bad')).toMatchObject({ tsunaguSyncPending: true, tsunaguSyncAttempts: TSUNAGU_SYNC_MAX_ATTEMPTS });
+		expect(slack.filter((t) => t.includes('自動の送り直しをやめます'))).toHaveLength(1);
+		expect(needsTsunaguRetry(s!)).toBe(false); // もう定期の対象にしない(毎日知らせ続けない)
+		const before = sent.length;
+		await retryTsunaguPending('s1');
+		expect(posts(/^POST \/episodes$/).length).toBe(sent.slice(0, before).filter((x) => x.method === 'POST' && x.path === '/episodes').length);
+	});
+});
+
+describe('回の削除・編集', () => {
+	test('送った結果を受け取れていなかった回(印だけあって ID が無い)を消す時は、Castopod で探して消す', async () => {
+		leftover = { e1: 77 };
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('e1', { tsunaguSyncPending: true, external: true })] }));
+		await call(episodeDELETE as never, 'DELETE', '/api/v1/shows/s1/episodes/e1', { slug: 's1', id: 'e1' });
+		expect(posts(/^POST \/episodes\/77\/delete$/)).toHaveLength(1);
+		expect((await getShow('s1'))?.tsunaguPendingDeletes).toBeUndefined();
+	});
+
+	test('Castopod から消せなかった回は控えて、送り直しで消せるまで試す', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('e1', { tsunaguEpisodeId: 31, external: true })] }));
+		fail.push({ re: /^POST \/episodes\/31\/delete$/, status: 500, times: 1 });
+		const res = await call(episodeDELETE as never, 'DELETE', '/api/v1/shows/s1/episodes/e1', { slug: 's1', id: 'e1' });
+		expect(res.status).toBe(200);
+		let s = await getShow('s1');
+		expect(s?.episodes).toHaveLength(0);
+		expect(s?.tsunaguPendingDeletes).toEqual([{ tsunaguEpisodeId: 31, episodeId: 'e1' }]);
+		// 番組を消す時にも、消せていない回を一緒に消しに行く
+		expect(planShowRemoval(s!).tsunaguEpisodes).toEqual([{ episodeId: 'e1', tsunaguEpisodeId: 31 }]);
+		expect(slack[0]).toContain('消せませんでした');
+		expect(needsTsunaguRetry(s!)).toBe(true);
+		await retryTsunaguPending('s1');
+		s = await getShow('s1');
+		expect(s?.tsunaguPendingDeletes).toBeUndefined();
+		expect(posts(/^POST \/episodes\/31\/delete$/)).toHaveLength(2);
+	});
+
+	test('公開後に説明を空にしても、Castopod には題名を入れて送る(空は受け付けられない)', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('e1', { tsunaguEpisodeId: 31 })] }));
+		await call(episodePATCH as never, 'PATCH', '/api/v1/shows/s1/episodes/e1', { slug: 's1', id: 'e1' }, { notes: '' });
+		const f = posts(/^POST \/episodes\/31$/)[0].form as URLSearchParams;
+		expect(f).toBeInstanceOf(URLSearchParams); // multipart で送らない(日本語の長い値の後ろを読み落とす不具合を避ける)
+		expect(f.get('description')).toBe('回 e1');
+	});
+});
+
+describe('番組の設定(カテゴリ・言語・露骨な表現の有無)', () => {
+	const patch = (body: unknown) => call(showPATCH as never, 'PATCH', '/api/v1/shows/s1', { slug: 's1' }, body);
+	const admin = (body: unknown) =>
+		adminPOST({ request: new Request('https://example.test/api/v1/admin/tsunagu', { method: 'POST', headers: { authorization: 'Bearer admin-secret', 'content-type': 'application/json' }, body: JSON.stringify(body) }) });
+
+	test('変えた時だけ Castopod に送る(変えていない保存では、link 済みの番組の設定を上書きしない)', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		await patch({ title: '題名だけ', category: 'Society & Culture' });
+		expect(sent.every((s) => !(s.form as FormData)?.has('category'))).toBe(true);
+		sent = [];
+		await patch({ category: 'Education', explicit: true });
+		const f = posts(/^POST \/podcasts\/7$/)[0].form as FormData;
+		expect([f.get('category'), f.get('language'), f.get('explicit')]).toEqual(['Education', null, 'yes']);
+	});
+
+	test('変えていない項目は送らない(link 済みの番組で言語だけ変えても、運営が Castopod で決めたカテゴリを上書きしない)', async () => {
+		// RSS インポートの写しは category が既定値のまま(Castopod 側の本当のカテゴリとは違う)
+		await saveShow(show('s1', { tsunaguPodcastId: 7, category: 'Society & Culture' }));
+		await patch({ language: 'en' });
+		const f = posts(/^POST \/podcasts\/7$/)[0].form as FormData;
+		expect([...f.keys()].sort()).toEqual(['language', 'updated_by']);
+	});
+
+	test('送れなかったら印を立て、保存は成功させる。次の送り直しで送る', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		fail.push({ re: /^POST \/podcasts\/7$/, status: 500, times: 1 });
+		expect((await patch({ language: 'en' })).status).toBe(200);
+		expect((await getShow('s1'))?.tsunaguMetaPending).toEqual(['language']);
+		expect(slack).toHaveLength(1);
+		sent = [];
+		await retryTsunaguPending('s1');
+		expect((await getShow('s1'))?.tsunaguMetaPending).toBeUndefined();
+		expect([...(posts(/^POST \/podcasts\/7$/)[0].form as FormData).keys()].sort()).toEqual(['language', 'updated_by']); // 送れなかった項目だけ
+	});
+
+	test('運営用 API の syncMeta は、slug と送る項目を指定して送り直す(項目の指定が無ければ 400)', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, category: 'Comedy' }));
+		expect(await (await admin({ action: 'syncMeta', slug: 's1', fields: ['category', 'explicit'] })).json()).toEqual({ slug: 's1', sent: { category: 'Comedy', explicit: false } });
+		const f = posts(/^POST \/podcasts\/7$/)[0].form as FormData;
+		expect([f.get('category'), f.get('language'), f.get('explicit')]).toEqual(['Comedy', null, 'no']);
+		await expect(admin({ action: 'syncMeta', slug: 's1' })).rejects.toMatchObject({ status: 400 });
+		await expect(admin({ action: 'syncMeta', slug: 's1', fields: ['title'] })).rejects.toMatchObject({ status: 400 });
+	});
+
+	test('運営用 API の syncChapters は、送信済みでチャプターのある回にだけ URL を付ける(説明文は送らない)', async () => {
+		const chapters = [{ start: 0, title: 'a' }, { start: 60, title: 'b' }, { start: 120, title: 'c' }];
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('e1', { tsunaguEpisodeId: 31, chapters }), ep('e2', { tsunaguEpisodeId: 32 }), ep('e3', { chapters })] }));
+		expect((await (await admin({ action: 'syncChapters', slug: 's1' })).json()).results).toEqual([{ episodeId: 'e1', ok: true }]);
+		const f = posts(/^POST \/episodes\/31$/)[0].form as URLSearchParams;
+		expect(f.get('chapters_remote_url')).toBe('https://humming-studio.com/feed/s1/chapters/e1.json');
+		expect(f.has('description')).toBe(false);
+	});
+});

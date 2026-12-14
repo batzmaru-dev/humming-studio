@@ -175,6 +175,21 @@ export function publicFeedUrl(show: {
 		: `https://humming-studio.com/feed/${show.slug}.xml`;
 }
 
+/** 番組のカテゴリ・言語・露骨な表現の有無(配信先の必須項目。Castopod の既定は Arts / ja / なし) */
+export interface PodcastMeta {
+	/** Apple のカテゴリ名(例: Society & Culture) */
+	category?: string;
+	/** 言語コード(ja・en など) */
+	language?: string;
+	explicit?: boolean;
+}
+
+function setMeta(form: FormData, meta: PodcastMeta) {
+	if (meta.category?.trim()) form.set('category', meta.category.trim());
+	if (meta.language?.trim()) form.set('language', meta.language.trim().slice(0, 2).toLowerCase());
+	if (meta.explicit !== undefined) form.set('explicit', meta.explicit ? 'yes' : 'no');
+}
+
 async function fetchBlob(url: string, timeoutMs = 60_000): Promise<Blob> {
 	const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
 	if (!res.ok) throw new Error(`ファイルの取得に失敗しました: ${res.status} ${url}`);
@@ -200,7 +215,24 @@ function castopodDate(iso: string): string {
 	return new Date(iso).toISOString().slice(0, 16).replace('T', ' ');
 }
 
+/** 番組の中から slug(= Humming Studio のエピソード UUID)の一致する回を探す(未公開の回も含む) */
+async function findEpisodeBySlug(podcastId: number, slug: string): Promise<TsunaguEpisode | null> {
+	const PAGE = 100;
+	for (let offset = 0; offset < 5000; offset += PAGE) {
+		const page = await th<TsunaguEpisode[]>(`/episodes?podcastIds=${podcastId}&limit=${PAGE}&offset=${offset}`, {
+			method: 'GET'
+		});
+		const hit = page.find((e) => e.slug === slug);
+		if (hit) return hit;
+		if (page.length < PAGE) break;
+	}
+	return null;
+}
+
 export const tsunaguHosting = {
+	/** 番組の中から、エピソード ID(slug)の一致する回を探す。無ければ null */
+	findEpisode: findEpisodeBySlug,
+
 	configured: tsunaguHostingConfigured,
 	listenUrl: tsunaguListenUrl,
 	rssUrl: tsunaguRssUrl,
@@ -220,6 +252,7 @@ export const tsunaguHosting = {
 		author: string;
 		ownerEmail?: string;
 		artworkURL?: string;
+		meta?: PodcastMeta;
 	}): Promise<TsunaguPodcast & { usedDefaultCover: boolean }> => {
 		const c = cfg();
 		if (!c) throw new Error('つなぐホスティングが未設定です');
@@ -255,6 +288,8 @@ export const tsunaguHosting = {
 					// 日本語を含む長い値の後ろにある項目を読み落とすことがあるため)
 					form.set('owner_email', owner.owner_email);
 					form.set('owner_email_in_feed', owner.owner_email_in_feed);
+					// カテゴリ・言語・露骨な表現も、同じ理由で title / description より前に置く
+					setMeta(form, params.meta ?? {});
 					form.set('title', params.title.slice(0, 128));
 					form.set('handle', handle);
 					// Castopod は説明が必須
@@ -318,6 +353,7 @@ export const tsunaguHosting = {
 		author?: string;
 		ownerEmail?: string;
 		cover?: PreparedCover;
+		meta?: PodcastMeta;
 	}): Promise<TsunaguPodcast> => {
 		const c = cfg();
 		if (!c) throw new Error('つなぐホスティングが未設定です');
@@ -329,6 +365,7 @@ export const tsunaguHosting = {
 			form.set('owner_email', owner.owner_email);
 			form.set('owner_email_in_feed', owner.owner_email_in_feed);
 		}
+		if (params.meta) setMeta(form, params.meta);
 		if (params.title !== undefined) form.set('title', params.title.slice(0, 128));
 		if (params.description !== undefined && params.description.trim() !== '')
 			form.set('description', params.description);
@@ -363,8 +400,12 @@ export const tsunaguHosting = {
 		description: string;
 		audioURL: string;
 		transcriptURL?: string;
+		/** チャプター(podcast:chapters の JSON)の公開 URL。Castopod のフィードに URL のまま載る */
+		chaptersURL?: string;
 		/** 元の公開日時(ISO8601)。過去のエピソードを移すとき、公開日を保つために渡す */
 		pubDate?: string;
+		/** 作成(Castopod が音声を取りに行く)を待つ上限。呼び出し元の残り時間に合わせて縮める */
+		timeoutMs?: number;
 	}): Promise<TsunaguEpisode> => {
 		const c = cfg();
 		if (!c) throw new Error('つなぐホスティングが未設定です');
@@ -383,12 +424,26 @@ export const tsunaguHosting = {
 		// 文字起こし(WebVTT)も Castopod 側が取りに行って実ファイルとして保存する(transcript_url)。
 		// Castopod のフィードは URL 参照(transcript_remote_url)の文字起こしを出力しないため。
 		if (params.transcriptURL) create.set('transcript_url', params.transcriptURL);
+		if (params.chaptersURL) {
+			create.set('chapters-choice', 'remote-url');
+			create.set('chapters_remote_url', params.chaptersURL);
+		}
 
-		const created = await th<TsunaguEpisode>('/episodes', {
-			method: 'POST',
-			body: create,
-			timeoutMs: 280_000
-		});
+		let created: TsunaguEpisode;
+		try {
+			created = await th<TsunaguEpisode>('/episodes', {
+				method: 'POST',
+				body: create,
+				timeoutMs: params.timeoutMs ?? 280_000
+			});
+		} catch (e) {
+			// 前回「作成は済んだが公開の手前で落ちた(時間切れなど)」回は、同じ slug が残っていて 409 になる。
+			// そのままだと何度送り直しても 409 で永久に詰まるので、残っている回を探して公開から続ける
+			if (!(e instanceof TsunaguHostingError && e.status === 409)) throw e;
+			const existing = await findEpisodeBySlug(params.podcastId, params.episodeId);
+			if (!existing) throw e;
+			created = existing;
+		}
 
 		const publish = new URLSearchParams();
 		publish.set('created_by', String(c.userId));
@@ -402,7 +457,13 @@ export const tsunaguHosting = {
 		} else {
 			publish.set('publication_method', 'now');
 		}
-		return th<TsunaguEpisode>(`/episodes/${created.id}/publish`, { method: 'POST', body: publish });
+		try {
+			return await th<TsunaguEpisode>(`/episodes/${created.id}/publish`, { method: 'POST', body: publish });
+		} catch (e) {
+			// 既に公開済み(409)なら、送信済みとして扱う
+			if (e instanceof TsunaguHostingError && e.status === 409) return created;
+			throw e;
+		}
 	},
 
 	/**
@@ -428,20 +489,28 @@ export const tsunaguHosting = {
 	/**
 	 * 既存エピソードの部分更新。Castopod本体には無い機能で、2026-08-24に自前で追加した
 	 * `POST /episodes/{id}` エンドポイント(EpisodeController::attemptUpdate)を呼ぶ。
-	 * 現時点ではHumming Studio側にエピソード編集APIが無いため、この関数を呼び出す口はまだ無い
-	 * (エピソード編集機能を追加する際に配線する)。
+	 * エピソードの公開後編集(PATCH /shows/<slug>/episodes/<id>)から呼ぶ。
+	 * ファイルを添付しないので application/x-www-form-urlencoded で送る(multipart で日本語の長い値の
+	 * 後ろの項目を読み落とす FrankenPHP の不具合を避ける)。
 	 */
 	updateEpisode: async (params: {
 		tsunaguEpisodeId: number;
 		title?: string;
 		description?: string;
+		/** 説明を空にされた時に代わりに入れる題名(今の題名) */
+		fallbackTitle?: string;
+		/** チャプター(podcast:chapters の JSON)の URL。空文字で外す */
+		chaptersURL?: string;
 	}): Promise<TsunaguEpisode> => {
 		const c = cfg();
 		if (!c) throw new Error('つなぐホスティングが未設定です');
-		const form = new FormData();
+		const form = new URLSearchParams();
 		form.set('updated_by', String(c.userId));
 		if (params.title !== undefined) form.set('title', params.title);
-		if (params.description !== undefined) form.set('description', params.description);
+		// Castopod は説明が空だと受け付けないので、空にされた時は題名で代える(作成時と同じ)
+		if (params.description !== undefined)
+			form.set('description', params.description.trim() || params.title || params.fallbackTitle || '-');
+		if (params.chaptersURL !== undefined) form.set('chapters_remote_url', params.chaptersURL);
 		return th<TsunaguEpisode>(`/episodes/${params.tsunaguEpisodeId}`, { method: 'POST', body: form });
 	}
 };
