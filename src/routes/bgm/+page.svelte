@@ -4,6 +4,7 @@
 	// - 曲が終わったら、キューに曲があればその先頭へ。空なら、いま見えている並び(絞り込み・並び替えの後)の次の曲へ。
 	//   キューは行の「…」の「次に再生」「キューに追加」で入れ、プレーヤーの「キュー」で並べ替え・外す(この端末が覚える)
 	// - 再生の計測(再生数・完全視聴・離脱位置)は、ブラウザでためてページを離れる時などにまとめて送る(statsReporter.ts)
+	// - 操作(ダウンロード・スター・キュー・絞り込みなど)は Vercel Web Analytics へ送る($lib/bgmUsage.ts)
 	// - スターは誰でも付けられる(サインイン不要・1 人 1 曲 1 つ。数えるのはサーバー、自分が付けた曲はこの端末が覚える)
 	// - 試聴・ダウンロードは押した時だけ /bgm/file から期限つき URL をもらう(最初の表示では音声を読み込まない)
 	// コメントは今回は作らない(誰が書けるか・公開前に確認するかを確認中)。足す時は、行の「…」の中と
@@ -35,6 +36,7 @@
 		type TrackFilter
 	} from '$lib/bgmPlayer';
 	import { LS_QUEUE, sanitizeQueue } from '$lib/bgmQueue';
+	import { sendUsage, usage } from '$lib/bgmUsage';
 	import { BgmPlayer, FileLinkError, fileLink } from './player.svelte';
 	import { StatsReporter } from './statsReporter';
 	import QueuePanel from './QueuePanel.svelte';
@@ -159,6 +161,7 @@
 			else mine.delete(t.id);
 			saveMine();
 			counts[t.id] = body.count;
+			if (body.changed) sendUsage(usage.star(t, on));
 			saveCount(t.id, body.count, typeof body.at === 'number' ? body.at : (data.stars?.at ?? 0));
 			if (on && !body.starred) {
 				showNotice(
@@ -298,10 +301,24 @@
 		if (next === 'stars') sortCounts = Object.fromEntries(tracks.map((t) => [t.id, starCount(t.id)]));
 		if (next === 'plays') sortCounts = { ...(data.plays?.counts ?? {}) };
 		sort = next;
+		sendUsage(usage.sort(next));
 	}
 	function pick(key: string, value: string) {
-		selected = { ...selected, [key]: selected[key] === value ? '' : value };
+		const on = selected[key] !== value;
+		selected = { ...selected, [key]: on ? value : '' };
+		if (on) sendUsage(usage.filter(key, value)); // 外した時は送らない
 	}
+	function pickAi(value: typeof aiFilter) {
+		if (value !== aiFilter && value !== 'all') sendUsage(usage.filter('作り方', value));
+		aiFilter = value;
+	}
+	/** 検索は、打つのを止めてこの時間たったら 1 回と数える(打っている途中は数えない) */
+	const SEARCH_COUNT_MS = 1500;
+	$effect(() => {
+		if (!appliedQuery.trim()) return;
+		const timer = setTimeout(() => sendUsage(usage.search(visible.length)), SEARCH_COUNT_MS);
+		return () => clearTimeout(timer);
+	});
 	function clearFilters() {
 		selected = {};
 		aiFilter = 'all';
@@ -318,6 +335,17 @@
 		order: () => ordered.map((t) => t.id),
 		siteName: `${NAME} - Humming Studio`,
 		onPlayed: (e) => stats.record(e)
+	});
+
+	/** 開いてから最初に音が出た時に 1 回だけ送る(訪問のうち何割が聴いたかを見るため) */
+	let firstPlaySent = false;
+	$effect(() => {
+		if (firstPlaySent || !player.playing || player.position <= 0) return;
+		const t = player.track;
+		const cue = player.cue;
+		if (!t || !cue) return;
+		firstPlaySent = true;
+		sendUsage(usage.firstPlay(t, cue));
 	});
 
 	// --- キュー ---
@@ -339,8 +367,10 @@
 		closeMenu(true);
 		if (next) {
 			player.enqueueNext(t.id);
+			sendUsage(usage.queue(t, true));
 			showNotice(`「${t.title}」を次に再生します。`);
 		} else if (player.enqueue(t.id)) {
+			sendUsage(usage.queue(t, false));
 			showNotice(`「${t.title}」をキューに追加しました(${player.upNext.length} 曲目)。`);
 		} else {
 			showNotice('キューがいっぱいです。プレーヤーの「キュー」から曲を外してください。');
@@ -432,6 +462,7 @@
 		pageNotice = null;
 		try {
 			const link = await fileLink(t.id, cue, fmt);
+			sendUsage(usage.download(t, cue, fmt)); // URL をもらえた(=ダウンロードが始まる)時だけ数える
 			window.location.assign(link.url);
 		} catch (err) {
 			pageNotice = err instanceof FileLinkError ? err.message : 'ダウンロードを始められませんでした。';
@@ -753,7 +784,7 @@
 								type="button"
 								class="chip fchip shrink-0 {aiFilter === value ? 'preset-filled-primary-500' : 'preset-tonal'}"
 								aria-pressed={aiFilter === value}
-								onclick={() => (aiFilter = value as typeof aiFilter)}>{label}</button
+								onclick={() => pickAi(value as typeof aiFilter)}>{label}</button
 							>
 						{/each}
 					</div>
