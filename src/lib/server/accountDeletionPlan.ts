@@ -67,6 +67,10 @@ export function planShowRemoval(show: Show): ShowRemovalPlan {
 		}
 	}
 	if (isOwnBlobURL(show.artworkURL)) blobURLs.add(show.artworkURL);
+	// こちらでは消したが Castopod からまだ消せていない回も、番組を消す時に一緒に消しに行く
+	for (const d of show.tsunaguPendingDeletes ?? []) {
+		if (d.tsunaguEpisodeId) tsunaguEpisodes.push({ episodeId: d.episodeId, tsunaguEpisodeId: d.tsunaguEpisodeId });
+	}
 	return {
 		slug: show.slug,
 		title: show.title,

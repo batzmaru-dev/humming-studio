@@ -7,7 +7,16 @@ import {
 	tsunaguHosting,
 	userOwnerEmail
 } from '$lib/server/tsunagu-hosting';
-import { pushCover, pushOwnerEmail, syncPendingEpisodes } from '$lib/server/tsunaguSync';
+import {
+	META_FIELDS,
+	chaptersUrl,
+	pushCover,
+	pushMeta,
+	pushOwnerEmail,
+	retryTsunaguPending,
+	syncPendingEpisodes,
+	type MetaField
+} from '$lib/server/tsunaguSync';
 
 export const prerender = false;
 // sync は 200 秒で打ち切る作り(syncPendingEpisodes)、syncOwnerEmail の全番組も番組ごとに順に送るため
@@ -42,6 +51,15 @@ export const config = { maxDuration: 300 };
  *            ok は Castopod がフィードの設定を応答で確かめられたときだけ true(confirmed === inFeed)。
  *            confirmed が null なら Castopod 側のパッチが当たっていない(旧版は項目を黙って無視する)。
  *            直ったかは、実際の RSS に <itunes:email> があることも確かめる。
+ *        { action: "syncMeta", slug, fields: ["category" | "language" | "explicit", ...] }
+ *          → 番組のカテゴリ・言語・露骨な表現の有無のうち、fields に挙げた項目を Castopod に送り直す
+ *            (Castopod の既定は Arts / ja / なし)。slug と fields は必須: 運営が Castopod で作って link した番組は
+ *            こちらの値(RSS インポートの既定値など)が Castopod と違うので、送る前にこちらの値を GET で確かめること。
+ *        { action: "syncChapters", slug }
+ *          → 送信済みの回のうちチャプターのある回に、チャプター(podcast:chapters)の URL を付ける。説明文は変えない。
+ *        { action: "retry", slug }
+ *          → 送れていない物(公開時に失敗した回・消せていない回・メール・カバー・カテゴリ等)を送り直す。
+ *            定期の実行(/api/v1/cron/tsunagu-retry)と同じ処理。
  *        { action: "syncCover", slug }
  *          → 番組のアートワークを Castopod のカバーに送り直す(1400px 未満は拡大・正方形でなければ中央を切り抜いて
  *            から送る)。slug は必須(運営が Castopod で手作りして link した番組のカバーを、まとめて上書きしないため)。
@@ -66,6 +84,12 @@ export async function GET({ request }: { request: Request }) {
 			tsunaguPodcastHandle: s.tsunaguPodcastHandle ?? null,
 			tsunaguFeedMigratedAt: s.tsunaguFeedMigratedAt ?? null,
 			tsunaguCoverPending: s.tsunaguCoverPending === true,
+			tsunaguMetaPending: s.tsunaguMetaPending ?? [],
+			category: s.category,
+			language: s.language,
+			explicit: s.explicit,
+			failedEpisodes: published.filter((e) => !e.tsunaguEpisodeId && e.tsunaguSyncPending).length,
+			pendingDeletes: s.tsunaguPendingDeletes?.length ?? 0,
 			feedURL: publicFeedUrl(s)
 		});
 	}
@@ -97,6 +121,42 @@ export async function POST({ request }: { request: Request }) {
 	if (!body || typeof body.slug !== 'string') throw error(400, 'slug is required');
 	const slug = body.slug;
 	if (!(await getShow(slug))) throw error(404, 'show not found');
+
+	if (body.action === 'syncMeta' || body.action === 'retry') {
+		if (!tsunaguHosting.configured()) throw error(503, 'tsunagu hosting is not configured');
+		const show = (await getShow(slug))!;
+		try {
+			if (body.action === 'retry') return json(await retryTsunaguPending(slug, 200_000));
+			if (!show.tsunaguPodcastId) throw error(409, 'show is not on tsunagu hosting');
+			const raw = (body as { fields?: unknown }).fields;
+			if (!Array.isArray(raw) || raw.length === 0 || !raw.every((f) => (META_FIELDS as readonly unknown[]).includes(f)))
+				throw error(400, 'fields is required: any of category, language, explicit');
+			const fields = raw as MetaField[];
+			await pushMeta(show, fields);
+			return json({ slug, sent: Object.fromEntries(fields.map((f) => [f, show[f]])) });
+		} catch (e) {
+			if ((e as { status?: number })?.status) throw e;
+			throw error(502, e instanceof Error ? e.message : 'sync failed');
+		}
+	}
+
+	if (body.action === 'syncChapters') {
+		if (!tsunaguHosting.configured()) throw error(503, 'tsunagu hosting is not configured');
+		const show = (await getShow(slug))!;
+		const results: { episodeId: string; ok: boolean }[] = [];
+		for (const episode of show.episodes) {
+			const chapters = chaptersUrl(slug, episode);
+			if (!episode.tsunaguEpisodeId || episode.status !== 'published' || !chapters) continue;
+			try {
+				await tsunaguHosting.updateEpisode({ tsunaguEpisodeId: episode.tsunaguEpisodeId, chaptersURL: chapters });
+				results.push({ episodeId: episode.id, ok: true });
+			} catch (e) {
+				console.error(`[tsunagu-hosting] chapters sync failed for show=${slug} episode=${episode.id}:`, e instanceof Error ? e.message : e);
+				results.push({ episodeId: episode.id, ok: false });
+			}
+		}
+		return json({ slug, results });
+	}
 
 	if (body.action === 'syncCover') {
 		if (!tsunaguHosting.configured()) throw error(503, 'tsunagu hosting is not configured');

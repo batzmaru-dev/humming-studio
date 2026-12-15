@@ -4,6 +4,8 @@ import { del } from '@vercel/blob';
 import { requireAuth } from '$lib/server/session';
 import { getShow, mutateShow, mutateUser, canPublish, type Episode } from '$lib/server/store';
 import { tsunaguHosting } from '$lib/server/tsunagu-hosting';
+import { deleteSyncedEpisode } from '$lib/server/tsunaguSync';
+import { notesWithChapters } from '$lib/podcastChapters';
 
 export const prerender = false;
 
@@ -41,7 +43,9 @@ export async function PATCH({ request, params }) {
 			await tsunaguHosting.updateEpisode({
 				tsunaguEpisodeId: episode.tsunaguEpisodeId,
 				title,
-				description: notes
+				// 説明を変えた時は、チャプターのタイムスタンプを足した形で送る(公開の時と同じ)
+				description: notes === undefined ? undefined : notesWithChapters(notes, episode.chapters ?? []),
+				fallbackTitle: episode.title
 			});
 		} catch (e) {
 			console.error(
@@ -73,20 +77,14 @@ export async function DELETE({ request, params }) {
 	const episode = removed;
 
 	// つなぐホスティング(Castopod)に送ってある回は、そちらからも消す。
-	// 失敗してもこちらの削除は成功として返すが、Castopod のフィードには残るのでログに出す
-	// (運営が Castopod の管理画面から消す)。
-	if (episode.tsunaguEpisodeId && tsunaguHosting.configured()) {
-		try {
-			await tsunaguHosting.deleteEpisode({
-				tsunaguEpisodeId: episode.tsunaguEpisodeId,
-				episodeId: episode.id
-			});
-		} catch (e) {
-			console.error(
-				`[tsunagu-hosting] episode delete failed for show=${params.slug} episode=${episode.id} tsunaguEpisodeId=${episode.tsunaguEpisodeId}:`,
-				e instanceof Error ? e.message : e
-			);
-		}
+	// 失敗してもこちらの削除は成功として返すが、Castopod のフィード(= 配信先)には残る。
+	// 消せなかった回は番組に控えて、消せるまで定期の送り直しで試す(運営にも知らせる)。
+	// 「送った結果を受け取れていなかった回」(印だけあって ID が無い)も、Castopod に届いていることがあるので探して消す
+	if ((episode.tsunaguEpisodeId || episode.tsunaguSyncPending) && tsunaguHosting.configured()) {
+		await deleteSyncedEpisode(params.slug, show.tsunaguPodcastId, {
+			...(episode.tsunaguEpisodeId ? { tsunaguEpisodeId: episode.tsunaguEpisodeId } : {}),
+			episodeId: episode.id
+		});
 	}
 
 	// RSS インポート由来のエピソードは外部音源参照なので、ストレージ計上も Blob 削除もしない。

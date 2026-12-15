@@ -1,6 +1,7 @@
 import { getShow, mutateShow, type Episode, type Show } from '$lib/server/store';
 import { coverFormatOf, fetchCover, redactEmails, tsunaguHosting, type TsunaguPodcast } from '$lib/server/tsunagu-hosting';
 import { notifySlack } from '$lib/server/pro';
+import { chaptersJson, notesWithChapters } from '$lib/podcastChapters';
 
 // Humming Studio の番組・エピソードを つなぐホスティング(Castopod)へ送る手順をまとめる。
 // 公開時の自動同期(episodes POST)と、運営による既存番組の移行(admin API)の両方がここを使う。
@@ -8,6 +9,26 @@ import { notifySlack } from '$lib/server/pro';
 /** Castopod に送る対象か(公開中のものだけ。takedown は送らない) */
 function syncable(e: Episode): boolean {
 	return e.status === 'published';
+}
+
+/** 自動の送り直しを試す回数の上限(音声が消えている・Castopod が受け付けない等、何度送っても通らない回で毎日知らせ続けないため) */
+export const TSUNAGU_SYNC_MAX_ATTEMPTS = 5;
+
+/** 公開の時に送れなかった印のある回(自動の送り直しの対象。上限に達した回は含めない) */
+function failedEpisodes(show: Show): Episode[] {
+	return show.episodes.filter(
+		(e) => syncable(e) && !e.tsunaguEpisodeId && e.tsunaguSyncPending && (e.tsunaguSyncAttempts ?? 0) < TSUNAGU_SYNC_MAX_ATTEMPTS
+	);
+}
+
+/** 回に「送れなかった」印を付ける */
+export async function markSyncPending(slug: string, episodeId: string): Promise<void> {
+	await mutateShow(slug, (s) => {
+		const ep = s.episodes.find((e) => e.id === episodeId);
+		if (!ep || ep.tsunaguEpisodeId || ep.tsunaguSyncPending) return null;
+		ep.tsunaguSyncPending = true;
+		return s;
+	});
 }
 
 function pending(show: Show): Episode[] {
@@ -33,6 +54,14 @@ export async function ensureTsunaguPodcast(slug: string): Promise<Show | null> {
 				);
 			}
 		}
+		if (show.tsunaguMetaPending?.length) {
+			try {
+				const fresh = (await getShow(slug)) ?? show;
+				await pushMeta(fresh, fresh.tsunaguMetaPending ?? []);
+			} catch (e) {
+				console.error(`[tsunagu-hosting] meta retry failed for show=${slug}: ${e instanceof Error ? e.message : String(e)}`);
+			}
+		}
 		// アートワークを送れていない番組も、公開のついでに送り直す(失敗しても公開は止めない)
 		if (show.tsunaguCoverPending) {
 			try {
@@ -50,7 +79,8 @@ export async function ensureTsunaguPodcast(slug: string): Promise<Show | null> {
 		description: show.description,
 		author: show.author,
 		ownerEmail: show.ownerEmail,
-		artworkURL: show.artworkURL
+		artworkURL: show.artworkURL,
+		meta: metaOf(show)
 	});
 
 	return mutateShow(slug, (s) => {
@@ -165,20 +195,85 @@ export async function pushCover(show: Show): Promise<{ sent: boolean; changed: s
 	}
 }
 
+export type MetaField = 'category' | 'language' | 'explicit';
+export const META_FIELDS: readonly MetaField[] = ['category', 'language', 'explicit'];
+
+function metaOf(show: Show, fields: readonly MetaField[] = META_FIELDS) {
+	return {
+		...(fields.includes('category') ? { category: show.category } : {}),
+		...(fields.includes('language') ? { language: show.language } : {}),
+		...(fields.includes('explicit') ? { explicit: show.explicit } : {})
+	};
+}
+
+/**
+ * 番組のカテゴリ・言語・露骨な表現の有無のうち、fields に挙げた項目だけを Castopod へ送る
+ * (Castopod の既定は Arts / ja / なし)。挙げていない項目には触れない: 運営が Castopod で作って link した
+ * 番組は、こちらの値(RSS インポートの既定値など)が Castopod と違うので、変えていない項目を送ると上書きしてしまう。
+ * 成功したら「未反映」の印(tsunaguMetaPending)からその項目を消し、失敗したら印に足して例外を投げ直す。
+ */
+export async function pushMeta(show: Show, fields: readonly MetaField[]): Promise<void> {
+	if (!show.tsunaguPodcastId) throw new Error('not linked to castopod');
+	const list = META_FIELDS.filter((f) => fields.includes(f));
+	if (list.length === 0) return;
+	const sent = metaOf(show, list);
+	try {
+		await tsunaguHosting.updatePodcast({ podcastId: show.tsunaguPodcastId, meta: sent });
+		if (show.tsunaguMetaPending?.length) {
+			await mutateShow(show.slug, (s) => {
+				// 送っている間に利用者が変えた項目は、印を残す(そちらの保存が送り直す)
+				const still = (s.tsunaguMetaPending ?? []).filter((f) => !list.includes(f) || s[f] !== show[f]);
+				if (still.length === (s.tsunaguMetaPending ?? []).length) return null;
+				if (still.length) s.tsunaguMetaPending = still;
+				else delete s.tsunaguMetaPending;
+				return s;
+			});
+		}
+	} catch (e) {
+		const had = show.tsunaguMetaPending ?? [];
+		if (list.some((f) => !had.includes(f))) {
+			await mutateShow(show.slug, (s) => {
+				s.tsunaguMetaPending = META_FIELDS.filter((f) => (s.tsunaguMetaPending ?? []).includes(f) || list.includes(f));
+				return s;
+			});
+			if (had.length === 0) {
+				await notifySlack(
+					`⚠️ 番組のカテゴリ・言語などを つなぐホスティング に反映できませんでした(show=${show.slug})。次の保存・公開・定期の送り直しで自動で送ります。`
+				);
+			}
+		}
+		throw e;
+	}
+}
+
+const SITE = 'https://humming-studio.com';
+
+/** チャプターの JSON(podcast:chapters)の公開 URL。チャプターの無い回は undefined */
+export function chaptersUrl(slug: string, episode: Episode): string | undefined {
+	return chaptersJson(episode.chapters ?? []) ? `${SITE}/feed/${slug}/chapters/${episode.id}.json` : undefined;
+}
+
 /** エピソード1件を Castopod に作成・公開し、Castopod 側の ID を控える */
-export async function syncEpisode(slug: string, podcastId: number, episode: Episode): Promise<void> {
+export async function syncEpisode(slug: string, podcastId: number, episode: Episode, timeoutMs?: number): Promise<void> {
 	const synced = await tsunaguHosting.createAndPublishEpisode({
 		podcastId,
 		episodeId: episode.id,
 		title: episode.title,
-		description: episode.notes,
+		// チャプターは説明文のタイムスタンプでも届ける(Apple Podcasts と Spotify の両方が読む)
+		description: notesWithChapters(episode.notes, episode.chapters ?? []),
 		audioURL: episode.audioURL,
 		transcriptURL: episode.transcriptURL,
-		pubDate: episode.pubDate
+		chaptersURL: chaptersUrl(slug, episode),
+		pubDate: episode.pubDate,
+		timeoutMs
 	});
 	await mutateShow(slug, (s) => {
 		const ep = s.episodes.find((e) => e.id === episode.id);
-		if (ep) ep.tsunaguEpisodeId = synced.id;
+		if (ep) {
+			ep.tsunaguEpisodeId = synced.id;
+			delete ep.tsunaguSyncPending;
+			delete ep.tsunaguSyncAttempts;
+		}
 		// 公開中の回がすべて Castopod に入ったら、フィードの正本を切り替える
 		// (新しい番組は最初の1話を送った時点でここを通る)
 		if (!s.tsunaguFeedMigratedAt && pending(s).length === 0) {
@@ -236,4 +331,166 @@ export async function syncPendingEpisodes(
 		migrated: Boolean(after?.tsunaguFeedMigratedAt),
 		errors
 	};
+}
+
+type PendingDelete = { tsunaguEpisodeId?: number; episodeId: string };
+
+/** Castopod から 1 回を消す。ID を控えていない回(送った結果を受け取れていなかった回)は、エピソード ID(slug)で探す */
+async function deleteOnCastopod(podcastId: number | undefined, target: PendingDelete): Promise<void> {
+	let id = target.tsunaguEpisodeId;
+	if (!id) {
+		if (!podcastId) return; // 番組が Castopod に無ければ、回も無い
+		id = (await tsunaguHosting.findEpisode(podcastId, target.episodeId))?.id;
+		if (!id) return; // Castopod に届いていなかった
+	}
+	await tsunaguHosting.deleteEpisode({ tsunaguEpisodeId: id, episodeId: target.episodeId });
+}
+
+/**
+ * こちらで消した回を Castopod からも消す。消せなかった回は番組に控え(tsunaguPendingDeletes)、
+ * 定期の送り直しで消せるまで試す。控えを新しく作った時だけ運営に知らせる。
+ */
+export async function deleteSyncedEpisode(slug: string, podcastId: number | undefined, target: PendingDelete): Promise<boolean> {
+	try {
+		await deleteOnCastopod(podcastId, target);
+		return true;
+	} catch (e) {
+		console.error(
+			`[tsunagu-hosting] episode delete failed for show=${slug} episode=${target.episodeId} tsunaguEpisodeId=${target.tsunaguEpisodeId ?? '(unknown)'}:`,
+			e instanceof Error ? e.message : e
+		);
+		await mutateShow(slug, (s) => {
+			const list = s.tsunaguPendingDeletes ?? [];
+			if (list.some((d) => d.episodeId === target.episodeId)) return null;
+			s.tsunaguPendingDeletes = [...list, target];
+			return s;
+		});
+		await notifySlack(
+			`⚠️ 削除した回を つなぐホスティング から消せませんでした(show=${slug})。配信先にはまだ残っています。定期の送り直しで自動で消します。`
+		);
+		return false;
+	}
+}
+
+/** 控えてある「まだ消せていない回」を消し直す。消せた数と残りを返す */
+export async function retryPendingDeletes(slug: string, deadline = Date.now() + 60_000): Promise<{ deleted: number; remaining: number }> {
+	const show = await getShow(slug);
+	const list = show?.tsunaguPendingDeletes ?? [];
+	let deleted = 0;
+	for (const target of list) {
+		if (Date.now() > deadline) break;
+		try {
+			await deleteOnCastopod(show?.tsunaguPodcastId, target);
+			deleted++;
+			await mutateShow(slug, (s) => {
+				const rest = (s.tsunaguPendingDeletes ?? []).filter((d) => d.episodeId !== target.episodeId);
+				if (rest.length) s.tsunaguPendingDeletes = rest;
+				else delete s.tsunaguPendingDeletes;
+				return s;
+			});
+		} catch (e) {
+			console.error(`[tsunagu-hosting] pending delete retry failed for show=${slug} episode=${target.episodeId}:`, e instanceof Error ? e.message : e);
+		}
+	}
+	return { deleted, remaining: list.length - deleted };
+}
+
+/** 回の送信に失敗したことを運営に知らせる(同じ番組では 6 時間に 1 回まで) */
+export async function reportSyncFailure(slug: string, detail: string): Promise<void> {
+	const show = await getShow(slug);
+	const last = show?.tsunaguSyncFailedAt ? Date.parse(show.tsunaguSyncFailedAt) : 0;
+	if (Date.now() - last < 6 * 3600_000) return;
+	await mutateShow(slug, (s) => {
+		s.tsunaguSyncFailedAt = new Date().toISOString();
+		return s;
+	});
+	await notifySlack(
+		`⚠️ 公開した回を つなぐホスティング に送れませんでした(show=${slug})。配信先(Apple・Spotify)にはまだ出ていません。定期の送り直しで自動で送ります。\n${redactEmails(detail).slice(0, 300)}`
+	);
+}
+
+/** これより残り時間が少ない時は、新しい回の送信を始めない(Castopod が音声を取り終えるのを待つ時間) */
+const MIN_SEND_MS = 45_000;
+
+/**
+ * 送れていない物(公開の時に送れなかった回・消せていない回・メール・カバー・カテゴリ等)をまとめて送り直す
+ * (公開の後と定期の実行から呼ぶ)。budgetMs の中で終える(関数の実行時間の上限で途中で切られないため)。
+ * 掲載をオフにしている番組の回は送らない。印の無い未送信の回も送らない。
+ * gaveUp は、上限(TSUNAGU_SYNC_MAX_ATTEMPTS)に達して自動の送り直しをやめた回の数。
+ */
+export async function retryTsunaguPending(
+	slug: string,
+	budgetMs = 120_000
+): Promise<{ slug: string; synced: number; remaining: number; gaveUp: number; errors: string[] }> {
+	const deadline = Date.now() + budgetMs;
+	const errors: string[] = [];
+	let synced = 0;
+	let gaveUp = 0;
+	const show = await getShow(slug);
+	if (!show) return { slug, synced, remaining: 0, gaveUp, errors };
+	if (show.tsunaguPendingDeletes?.length) {
+		const r = await retryPendingDeletes(slug, Math.min(deadline, Date.now() + 60_000));
+		if (r.remaining) errors.push(`消せていない回 ${r.remaining} 件`);
+	}
+	const queue = show.radioKeizaiOptIn ? failedEpisodes(show).sort((a, b) => a.pubDate.localeCompare(b.pubDate)) : [];
+	let remaining = queue.length;
+	if (queue.length > 0 || show.tsunaguPodcastId) {
+		try {
+			// 番組の設定(メール・カバー・カテゴリ等)の送り直しは ensureTsunaguPodcast が印を見て行う
+			const linked = await ensureTsunaguPodcast(slug);
+			if (queue.length > 0 && !linked?.tsunaguPodcastId) errors.push('番組を つなぐホスティング に作れませんでした');
+			for (const queued of queue) {
+				const left = deadline - Date.now();
+				if (left < MIN_SEND_MS || !linked?.tsunaguPodcastId) break;
+				// 待っている間に消された・取り下げられた・送り終えた回は送らない
+				const now = await getShow(slug);
+				const episode = now?.episodes.find((e) => e.id === queued.id);
+				if (!now?.radioKeizaiOptIn || !episode || !syncable(episode) || episode.tsunaguEpisodeId) {
+					remaining--;
+					continue;
+				}
+				try {
+					await syncEpisode(slug, linked.tsunaguPodcastId, episode, Math.min(280_000, left - 15_000));
+					synced++;
+					remaining--;
+				} catch (e) {
+					errors.push(`${episode.id}: ${e instanceof Error ? e.message : String(e)}`);
+					let attempts = 0;
+					await mutateShow(slug, (s) => {
+						const ep = s.episodes.find((x) => x.id === episode.id);
+						if (!ep || ep.tsunaguEpisodeId) return null;
+						ep.tsunaguSyncAttempts = attempts = (ep.tsunaguSyncAttempts ?? 0) + 1;
+						return s;
+					});
+					if (attempts >= TSUNAGU_SYNC_MAX_ATTEMPTS) {
+						gaveUp++;
+						await notifySlack(
+							`🛑 回を つなぐホスティング に ${attempts} 回送り直しましたが通りませんでした(show=${slug} episode=${episode.id})。自動の送り直しをやめます。配信先には出ていません。原因を確かめて、admin API の sync で送り直してください。`
+						);
+					}
+					// 1 つの回が通らなくても、後ろの回は試す
+				}
+			}
+		} catch (e) {
+			errors.push(e instanceof Error ? e.message : String(e));
+		}
+	}
+	if (remaining === 0 && show.tsunaguSyncFailedAt) {
+		await mutateShow(slug, (s) => {
+			if (!s.tsunaguSyncFailedAt) return null;
+			delete s.tsunaguSyncFailedAt;
+			return s;
+		});
+	}
+	return { slug, synced, remaining, gaveUp, errors };
+}
+
+/** 送り直しが要る番組か */
+export function needsTsunaguRetry(show: Show): boolean {
+	return Boolean(
+		show.tsunaguPendingDeletes?.length ||
+			(show.tsunaguPodcastId && (show.tsunaguOwnerEmailPending || show.tsunaguCoverPending || show.tsunaguMetaPending?.length)) ||
+			// 公開の時に送れなかった回がある(印の無い未送信の回は対象にしない)
+			(show.radioKeizaiOptIn && failedEpisodes(show).length > 0)
+	);
 }

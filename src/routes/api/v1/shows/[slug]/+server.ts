@@ -9,7 +9,7 @@ import {
 	tsunaguRssUrl,
 	userOwnerEmail
 } from '$lib/server/tsunagu-hosting';
-import { pushCover, pushOwnerEmail } from '$lib/server/tsunaguSync';
+import { META_FIELDS, pushCover, pushMeta, pushOwnerEmail } from '$lib/server/tsunaguSync';
 
 import { removeShow } from '$lib/server/accountDeletion';
 
@@ -117,6 +117,23 @@ export async function PATCH({ request, params }) {
 			console.error(
 				`[tsunagu-hosting] podcast update failed for show=${params.slug}: ${redactEmails(e instanceof Error ? e.message : String(e))}`
 			);
+		}
+		// カテゴリ・言語・露骨な表現の有無も、利用者が実際に変えたとき(または前回送れなかったとき)だけ送る
+		// (運営が Castopod で手作りして link した番組の設定を、変えていない保存で上書きしないため)
+		// 送るのは変えた項目だけ(と、前回送れなかった項目)
+		const metaFields = META_FIELDS.filter(
+			(f) =>
+				(f === 'explicit' ? typeof body.explicit === 'boolean' : typeof body[f] === 'string') && body[f] !== existing[f]
+		);
+		const sendFields = META_FIELDS.filter((f) => metaFields.includes(f) || show.tsunaguMetaPending?.includes(f));
+		if (sendFields.length > 0) {
+			try {
+				await pushMeta((await getShow(params.slug)) ?? show, sendFields);
+			} catch (e) {
+				console.error(`[tsunagu-hosting] meta update failed for show=${params.slug}: ${e instanceof Error ? e.message : String(e)}`);
+			} finally {
+				latest = (await getShow(params.slug)) ?? latest;
+			}
 		}
 		if (sendCover) {
 			// 失敗したら pushCover が「未反映」の印を立て、次の公開で送り直す
