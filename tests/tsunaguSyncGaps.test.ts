@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import sharp from 'sharp';
 import { chapterLines, chaptersJson, hasTimestamps, notesWithChapters } from '$lib/podcastChapters';
 import { TSUNAGU_SYNC_MAX_ATTEMPTS, needsTsunaguRetry, retryTsunaguPending } from '$lib/server/tsunaguSync';
+import { tsunaguEpisodeSlug } from '$lib/server/tsunagu-hosting';
 import { planShowRemoval } from '$lib/server/accountDeletionPlan';
 import { SCHEMA_SQL, getShow, saveShow, type Episode, type Show } from '$lib/server/store';
 import { issueSession } from '$lib/server/session';
@@ -39,6 +40,8 @@ let fail: { re: RegExp; status: number; times: number }[] = [];
 /** Castopod に「作成済み・未公開」で残っている回(slug → id) */
 let leftover: Record<string, number> = {};
 let nextEpisodeId = 100;
+/** Castopod の応答の has_transcript(undefined = 古い Castopod。項目を返さない) */
+let hasTranscript: boolean | undefined;
 
 async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
 	const url = String(input);
@@ -65,7 +68,10 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
 		return Response.json({ id: nextEpisodeId++, slug, title: 't', audio_url: '', cover_url: '' });
 	}
 	if (method === 'POST' && /^\/episodes\/\d+\/publish$/.test(path)) {
-		return Response.json({ id: Number(path.split('/')[2]), slug: 's', title: 't', audio_url: '', cover_url: '' });
+		return Response.json({ id: Number(path.split('/')[2]), slug: 's', title: 't', audio_url: '', cover_url: '', ...(hasTranscript === undefined ? {} : { has_transcript: hasTranscript }) });
+	}
+	if (method === 'POST' && /^\/episodes\/\d+$/.test(path)) {
+		return Response.json({ id: Number(path.split('/')[2]), slug: 's', title: 't', audio_url: '', cover_url: '', ...(hasTranscript === undefined ? {} : { has_transcript: hasTranscript }) });
 	}
 	return Response.json({ id: 7, handle: 'my_show', title: 't', feed_url: '', cover_url: '' });
 }
@@ -101,6 +107,7 @@ beforeEach(async () => {
 	fail = [];
 	leftover = {};
 	nextEpisodeId = 100;
+	hasTranscript = undefined;
 	env.TSUNAGU_HOSTING_BASE_URL = BASE;
 	env.TSUNAGU_HOSTING_USERNAME = 'test-user';
 	env.TSUNAGU_HOSTING_PASSWORD = 'test-password';
@@ -278,6 +285,71 @@ describe('回を送れなかった時', () => {
 		const out = await (await cronGET(req)).json();
 		expect(out.results[0]).toMatchObject({ slug: 's1', synced: 0, failed: true });
 		expect(slack.at(-1)).toContain('まだ送れていない番組');
+	});
+});
+
+describe('文字起こしの取り込み', () => {
+	const VTT = 'https://blob.example.test/transcript/t.vtt';
+
+	test('回は送れたが文字起こしを取り込めていない時は、印を付けて知らせ、送り直しで取り込み直す', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		hasTranscript = false;
+		await publish('s1', { transcriptURL: VTT });
+		let s = await getShow('s1');
+		expect(s?.episodes[0]).toMatchObject({ tsunaguEpisodeId: 100, tsunaguTranscriptPending: true });
+		expect(slack[0]).toContain('文字起こしを取り込めませんでした');
+		expect(needsTsunaguRetry(s!)).toBe(true);
+		sent = [];
+		hasTranscript = true;
+		await retryTsunaguPending('s1');
+		expect((posts(/^POST \/episodes\/100$/)[0].form as URLSearchParams).get('transcript_url')).toBe(VTT);
+		s = await getShow('s1');
+		expect(s?.episodes[0].tsunaguTranscriptPending).toBeUndefined();
+		expect(needsTsunaguRetry(s!)).toBe(false);
+	});
+
+	test('取り込めていれば印を付けない。古い Castopod(結果を返さない)でも付けない。文字起こしの無い回にも付けない', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		hasTranscript = true;
+		await publish('s1', { transcriptURL: VTT });
+		hasTranscript = undefined;
+		await publish('s1', { transcriptURL: VTT });
+		hasTranscript = false;
+		await publish('s1');
+		expect((await getShow('s1'))?.episodes.every((e) => !e.tsunaguTranscriptPending)).toBe(true);
+		expect(slack).toHaveLength(0);
+	});
+
+	test('取り込み直しも上限の回数でやめる', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('e1', { tsunaguEpisodeId: 31, transcriptURL: VTT, tsunaguTranscriptPending: true })] }));
+		hasTranscript = false;
+		for (let i = 0; i < TSUNAGU_SYNC_MAX_ATTEMPTS + 2; i++) await retryTsunaguPending('s1');
+		expect(posts(/^POST \/episodes\/31$/)).toHaveLength(TSUNAGU_SYNC_MAX_ATTEMPTS);
+		expect(slack.filter((t) => t.includes('取り込み直しをやめます'))).toHaveLength(1);
+	});
+});
+
+describe('RSS から取り込んだ番組の回の ID', () => {
+	test('Humming Studio の ID(UUID)はそのまま slug にする。URL などの ID は、ID から決まる短い名前にする', () => {
+		const uuid = '1a039e8f-bbfb-4b66-83e8-dcb7fa5fd458';
+		expect(tsunaguEpisodeSlug(uuid)).toBe(uuid);
+		const guid = 'https://anchor.fm/s/abc/podcast/play/12345/https%3A%2F%2Fexample.com%2Fa.mp3?x=1';
+		const slug = tsunaguEpisodeSlug(guid);
+		expect(slug).toMatch(/^ep-[0-9a-f]{32}$/);
+		expect(tsunaguEpisodeSlug(guid)).toBe(slug); // 同じ ID なら毎回同じ(409 からの復旧・削除で同じ回を指す)
+		expect(tsunaguEpisodeSlug('x'.repeat(200))).toMatch(/^ep-/);
+	});
+
+	test('作成では slug を安全な名前に、GUID は元の ID のままで送る。削除も同じ slug で確かめる', async () => {
+		const guid = 'https://example.com/feed/episode?id=42';
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep(guid, { tsunaguSyncPending: true })] }));
+		await retryTsunaguPending('s1');
+		const create = posts(/^POST \/episodes$/)[0].form as URLSearchParams;
+		expect(create.get('slug')).toBe(tsunaguEpisodeSlug(guid));
+		expect(create.get('guid')).toBe(guid);
+		const id = (await getShow('s1'))!.episodes[0].tsunaguEpisodeId!;
+		await call(episodeDELETE as never, 'DELETE', `/api/v1/shows/s1/episodes/x`, { slug: 's1', id: guid });
+		expect((posts(new RegExp(`^POST /episodes/${id}/delete$`))[0].form as URLSearchParams).get('slug')).toBe(tsunaguEpisodeSlug(guid));
 	});
 });
 

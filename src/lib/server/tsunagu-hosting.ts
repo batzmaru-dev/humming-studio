@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { env } from '$env/dynamic/private';
 import { prepareCover, type PreparedCover } from './podcastCover';
 
@@ -64,6 +65,8 @@ async function th<T>(
 export interface TsunaguEpisode {
 	id: number;
 	slug: string;
+	/** 文字起こしが付いているか(transcript_url の取り込みの結果)。2026-12-15 に Castopod 側へ追加。古い版は返さない */
+	has_transcript?: boolean;
 	title: string;
 	audio_url: string;
 	cover_url: string;
@@ -215,8 +218,19 @@ function castopodDate(iso: string): string {
 	return new Date(iso).toISOString().slice(0, 16).replace('T', ' ');
 }
 
-/** 番組の中から slug(= Humming Studio のエピソード UUID)の一致する回を探す(未公開の回も含む) */
-async function findEpisodeBySlug(podcastId: number, slug: string): Promise<TsunaguEpisode | null> {
+/**
+ * Castopod 側の回の slug。Humming Studio のエピソード ID(UUID)はそのまま使う。
+ * RSS から取り込んだ番組の ID は元のフィードの GUID(URL など)で、Castopod の slug に使えない文字や
+ * 長さ(128 字まで)のことがあるので、その時は ID から決まる短い名前にする(同じ ID なら毎回同じ)。
+ */
+export function tsunaguEpisodeSlug(episodeId: string): string {
+	if (/^[A-Za-z0-9_-]{1,128}$/.test(episodeId)) return episodeId;
+	return `ep-${createHash('sha256').update(episodeId).digest('hex').slice(0, 32)}`;
+}
+
+/** 番組の中から、エピソード ID に対応する slug の回を探す(未公開の回も含む) */
+async function findEpisodeBySlug(podcastId: number, episodeId: string): Promise<TsunaguEpisode | null> {
+	const slug = tsunaguEpisodeSlug(episodeId);
 	const PAGE = 100;
 	for (let offset = 0; offset < 5000; offset += PAGE) {
 		const page = await th<TsunaguEpisode[]>(`/episodes?podcastIds=${podcastId}&limit=${PAGE}&offset=${offset}`, {
@@ -412,8 +426,9 @@ export const tsunaguHosting = {
 
 		const create = new URLSearchParams();
 		create.set('title', params.title);
-		create.set('slug', params.episodeId);
-		create.set('guid', params.episodeId);
+		create.set('slug', tsunaguEpisodeSlug(params.episodeId));
+		// GUID は元の ID のまま(購読アプリが同じ回として扱う)。Castopod の上限は 255 字
+		create.set('guid', params.episodeId.slice(0, 255));
 		create.set('podcast_id', String(params.podcastId));
 		// Castopod は description が無いと 500 になる
 		create.set('description', params.description.trim() || params.title);
@@ -473,7 +488,7 @@ export const tsunaguHosting = {
 	 */
 	deleteEpisode: async (params: { tsunaguEpisodeId: number; episodeId: string }): Promise<void> => {
 		const body = new URLSearchParams();
-		body.set('slug', params.episodeId);
+		body.set('slug', tsunaguEpisodeSlug(params.episodeId));
 		try {
 			await th<unknown>(`/episodes/${params.tsunaguEpisodeId}/delete`, {
 				method: 'POST',
@@ -501,6 +516,8 @@ export const tsunaguHosting = {
 		fallbackTitle?: string;
 		/** チャプター(podcast:chapters の JSON)の URL。空文字で外す */
 		chaptersURL?: string;
+		/** 文字起こし(.vtt / .srt)の URL。Castopod が取り直して差し替える。結果は応答の has_transcript */
+		transcriptURL?: string;
 	}): Promise<TsunaguEpisode> => {
 		const c = cfg();
 		if (!c) throw new Error('つなぐホスティングが未設定です');
@@ -511,6 +528,7 @@ export const tsunaguHosting = {
 		if (params.description !== undefined)
 			form.set('description', params.description.trim() || params.title || params.fallbackTitle || '-');
 		if (params.chaptersURL !== undefined) form.set('chapters_remote_url', params.chaptersURL);
+		if (params.transcriptURL) form.set('transcript_url', params.transcriptURL);
 		return th<TsunaguEpisode>(`/episodes/${params.tsunaguEpisodeId}`, { method: 'POST', body: form });
 	}
 };

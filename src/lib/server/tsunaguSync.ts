@@ -267,12 +267,17 @@ export async function syncEpisode(slug: string, podcastId: number, episode: Epis
 		pubDate: episode.pubDate,
 		timeoutMs
 	});
+	let transcriptMissing = false;
 	await mutateShow(slug, (s) => {
 		const ep = s.episodes.find((e) => e.id === episode.id);
 		if (ep) {
 			ep.tsunaguEpisodeId = synced.id;
 			delete ep.tsunaguSyncPending;
 			delete ep.tsunaguSyncAttempts;
+			// 文字起こしを送ったのに付いていない(Castopod が取り込めなかった)回は、印を付けて取り込み直す。
+			// has_transcript を返さない古い Castopod では判断しない
+			if (ep.transcriptURL && synced.has_transcript === false) ep.tsunaguTranscriptPending = transcriptMissing = true;
+			else delete ep.tsunaguTranscriptPending;
 		}
 		// 公開中の回がすべて Castopod に入ったら、フィードの正本を切り替える
 		// (新しい番組は最初の1話を送った時点でここを通る)
@@ -281,6 +286,11 @@ export async function syncEpisode(slug: string, podcastId: number, episode: Epis
 		}
 		return s;
 	});
+	if (transcriptMissing) {
+		await notifySlack(
+			`⚠️ 回は つなぐホスティング に送れましたが、文字起こしを取り込めませんでした(show=${slug} episode=${episode.id})。定期の送り直しで取り込み直します。`
+		);
+	}
 }
 
 /**
@@ -432,6 +442,10 @@ export async function retryTsunaguPending(
 		const r = await retryPendingDeletes(slug, Math.min(deadline, Date.now() + 60_000));
 		if (r.remaining) errors.push(`消せていない回 ${r.remaining} 件`);
 	}
+	if (transcriptPending(show).length > 0) {
+		const r = await retryTranscripts(slug, Math.min(deadline, Date.now() + 60_000));
+		if (r.remaining) errors.push(`文字起こしを取り込めていない回 ${r.remaining} 件`);
+	}
 	const queue = show.radioKeizaiOptIn ? failedEpisodes(show).sort((a, b) => a.pubDate.localeCompare(b.pubDate)) : [];
 	let remaining = queue.length;
 	if (queue.length > 0 || show.tsunaguPodcastId) {
@@ -485,10 +499,55 @@ export async function retryTsunaguPending(
 	return { slug, synced, remaining, gaveUp, errors };
 }
 
+/** 文字起こしを取り込めていない回(取り込み直しの対象。上限に達した回は含めない) */
+function transcriptPending(show: Show): Episode[] {
+	return show.episodes.filter(
+		(e) =>
+			syncable(e) && e.tsunaguEpisodeId && e.tsunaguTranscriptPending && e.transcriptURL && (e.tsunaguSyncAttempts ?? 0) < TSUNAGU_SYNC_MAX_ATTEMPTS
+	);
+}
+
+/** 文字起こしを取り込めていない回に、もう一度取り込ませる。取り込めた数と残りを返す */
+export async function retryTranscripts(slug: string, deadline = Date.now() + 60_000): Promise<{ imported: number; remaining: number }> {
+	const show = await getShow(slug);
+	const queue = show ? transcriptPending(show) : [];
+	let imported = 0;
+	for (const episode of queue) {
+		if (Date.now() > deadline) break;
+		let ok = false;
+		try {
+			const r = await tsunaguHosting.updateEpisode({ tsunaguEpisodeId: episode.tsunaguEpisodeId!, transcriptURL: episode.transcriptURL });
+			ok = r.has_transcript === true;
+		} catch (e) {
+			console.error(`[tsunagu-hosting] transcript retry failed for show=${slug} episode=${episode.id}:`, e instanceof Error ? e.message : e);
+		}
+		let attempts = 0;
+		await mutateShow(slug, (s) => {
+			const ep = s.episodes.find((x) => x.id === episode.id);
+			if (!ep) return null;
+			if (ok) {
+				delete ep.tsunaguTranscriptPending;
+				delete ep.tsunaguSyncAttempts;
+			} else {
+				ep.tsunaguSyncAttempts = attempts = (ep.tsunaguSyncAttempts ?? 0) + 1;
+			}
+			return s;
+		});
+		if (ok) imported++;
+		else if (attempts >= TSUNAGU_SYNC_MAX_ATTEMPTS) {
+			await notifySlack(
+				`🛑 回の文字起こしを つなぐホスティング に ${attempts} 回取り込み直しましたが通りませんでした(show=${slug} episode=${episode.id})。自動の取り込み直しをやめます。配信先には文字起こしが出ていません。`
+			);
+		}
+	}
+	return { imported, remaining: queue.length - imported };
+}
+
 /** 送り直しが要る番組か */
 export function needsTsunaguRetry(show: Show): boolean {
 	return Boolean(
 		show.tsunaguPendingDeletes?.length ||
+			transcriptPending(show).length > 0 ||
 			(show.tsunaguPodcastId && (show.tsunaguOwnerEmailPending || show.tsunaguCoverPending || show.tsunaguMetaPending?.length)) ||
 			// 公開の時に送れなかった回がある(印の無い未送信の回は対象にしない)
 			(show.radioKeizaiOptIn && failedEpisodes(show).length > 0)
