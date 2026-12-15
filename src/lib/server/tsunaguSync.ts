@@ -1,10 +1,29 @@
 import { getShow, mutateShow, type Episode, type Show } from '$lib/server/store';
-import { coverFormatOf, fetchCover, redactEmails, tsunaguHosting, type TsunaguPodcast } from '$lib/server/tsunagu-hosting';
+import {
+	coverFormatOf,
+	fetchCover,
+	redactEmails,
+	tsunaguFeedMigrated,
+	tsunaguHosting,
+	type TsunaguPodcast
+} from '$lib/server/tsunagu-hosting';
 import { notifySlack } from '$lib/server/pro';
 import { chaptersJson, notesWithChapters } from '$lib/podcastChapters';
 
 // Humming Studio の番組・エピソードを つなぐホスティング(Castopod)へ送る手順をまとめる。
 // 公開時の自動同期(episodes POST)と、運営による既存番組の移行(admin API)の両方がここを使う。
+
+/**
+ * この番組の回を つなぐホスティング(Castopod)へ送るか。
+ * - 「ラジオ経済で番組を紹介」がオンの番組
+ * - オフでも、フィードの正本が既に Castopod にある番組(/feed/<slug>.xml が Castopod へ転送されている)。
+ *   配信先(Apple・Spotify)は Castopod のフィードだけを見ているので、送らないと新しい回がどこにも出なくなる
+ *   (2026-12-15 川上の決定: オフは「ラジオ経済のサイトで紹介しない」の意味にし、配信は続ける)。
+ * オフで、まだ自前のフィードで配信している番組は送らない(これまでどおり)。
+ */
+export function distributesViaTsunagu(show: Show): boolean {
+	return show.radioKeizaiOptIn || tsunaguFeedMigrated(show);
+}
 
 /** Castopod に送る対象か(公開中のものだけ。takedown は送らない) */
 function syncable(e: Episode): boolean {
@@ -309,8 +328,8 @@ export async function syncPendingEpisodes(
 	// 掲載をオフにしている番組は送らない(運営の操作でも、利用者の選択を越えない)
 	const current = await getShow(slug);
 	if (!current) throw new Error('show not found');
-	if (!current.radioKeizaiOptIn) {
-		throw new Error('この番組は「ラジオ経済で番組を紹介」がオフのため送信しません');
+	if (!distributesViaTsunagu(current)) {
+		throw new Error('この番組は「ラジオ経済で番組を紹介」がオフで、自前のフィードで配信しているため送信しません');
 	}
 
 	const show = await ensureTsunaguPodcast(slug);
@@ -446,7 +465,7 @@ export async function retryTsunaguPending(
 		const r = await retryTranscripts(slug, Math.min(deadline, Date.now() + 60_000));
 		if (r.remaining) errors.push(`文字起こしを取り込めていない回 ${r.remaining} 件`);
 	}
-	const queue = show.radioKeizaiOptIn ? failedEpisodes(show).sort((a, b) => a.pubDate.localeCompare(b.pubDate)) : [];
+	const queue = distributesViaTsunagu(show) ? failedEpisodes(show).sort((a, b) => a.pubDate.localeCompare(b.pubDate)) : [];
 	let remaining = queue.length;
 	if (queue.length > 0 || show.tsunaguPodcastId) {
 		try {
@@ -459,7 +478,7 @@ export async function retryTsunaguPending(
 				// 待っている間に消された・取り下げられた・送り終えた回は送らない
 				const now = await getShow(slug);
 				const episode = now?.episodes.find((e) => e.id === queued.id);
-				if (!now?.radioKeizaiOptIn || !episode || !syncable(episode) || episode.tsunaguEpisodeId) {
+				if (!now || !distributesViaTsunagu(now) || !episode || !syncable(episode) || episode.tsunaguEpisodeId) {
 					remaining--;
 					continue;
 				}
@@ -550,6 +569,6 @@ export function needsTsunaguRetry(show: Show): boolean {
 			transcriptPending(show).length > 0 ||
 			(show.tsunaguPodcastId && (show.tsunaguOwnerEmailPending || show.tsunaguCoverPending || show.tsunaguMetaPending?.length)) ||
 			// 公開の時に送れなかった回がある(印の無い未送信の回は対象にしない)
-			(show.radioKeizaiOptIn && failedEpisodes(show).length > 0)
+			(distributesViaTsunagu(show) && failedEpisodes(show).length > 0)
 	);
 }

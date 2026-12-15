@@ -3,6 +3,7 @@ import { requireAuth } from '$lib/server/session';
 import { getShow, mutateShow, mutateUser, canPublish, LIMITS, type Episode } from '$lib/server/store';
 import { tsunaguHosting } from '$lib/server/tsunagu-hosting';
 import {
+	distributesViaTsunagu,
 	ensureTsunaguPodcast,
 	needsTsunaguRetry,
 	reportSyncFailure,
@@ -79,7 +80,7 @@ export async function POST({ request, params }) {
 	};
 	// つなぐホスティングへ送る番組の回は、送る前に「まだ送れていない」印を付けておき、送れたら消す。
 	// 送っている途中で関数が打ち切られても印が残り、定期の送り直しが拾う(黙って配信先に出ないままにしない)
-	const sendToTsunagu = show.radioKeizaiOptIn && tsunaguHosting.configured();
+	const sendToTsunagu = distributesViaTsunagu(show) && tsunaguHosting.configured();
 	if (sendToTsunagu) episode.tsunaguSyncPending = true;
 	const startedAt = Date.now();
 
@@ -98,14 +99,17 @@ export async function POST({ request, params }) {
 
 	// 「ラジオ経済で番組を紹介」(radioKeizaiOptIn)がオンの番組は、公開先を つなぐホスティング
 	// (Castopod / podcast.radio-keizai.com)にする。番組がまだ無ければここで作り、エピソードを送る。
-	// オフの番組は送らない(掲載は番組ごとに選べる。規約第5条)。フィードは従来どおりこちらで配信する。Humming Studio 側の保存は上の mutateShow で済んでいるので、
+	// オフの番組は、フィードの正本が既に Castopod にある時だけ送る(送らないと配信先に新しい回が出ない。
+	// distributesViaTsunagu)。オフで自前のフィードの番組は送らず、従来どおりこちらで配信する。
+	// Humming Studio 側の保存は上の mutateShow で済んでいるので、
 	// ここが失敗してもレスポンスは失敗にしない(未送信のエピソードは運営が
 	// admin API の sync で送り直せる)。
 	if (sendToTsunagu) {
 		try {
 			const linked = await ensureTsunaguPodcast(params.slug);
 			if (!linked?.tsunaguPodcastId) throw new Error('番組を つなぐホスティング に作れませんでした');
-			await syncEpisode(params.slug, linked.tsunaguPodcastId, episode, 220_000);
+			// Castopod は音声を取りに行き、音量を整えてから保存する(34 分の回で 2 分ほど)ので長めに待つ
+			await syncEpisode(params.slug, linked.tsunaguPodcastId, episode, 250_000);
 			// 前に送れなかった回などが残っていれば、時間に余裕がある時だけここで送り直す(無ければ定期の送り直しが送る)
 			if (Date.now() - startedAt < 60_000 && needsTsunaguRetry((await getShow(params.slug)) ?? show)) {
 				await retryTsunaguPending(params.slug, 150_000);
