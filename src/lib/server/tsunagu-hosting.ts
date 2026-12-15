@@ -439,6 +439,10 @@ export const tsunaguHosting = {
 		// 文字起こし(WebVTT)も Castopod 側が取りに行って実ファイルとして保存する(transcript_url)。
 		// Castopod のフィードは URL 参照(transcript_remote_url)の文字起こしを出力しないため。
 		if (params.transcriptURL) create.set('transcript_url', params.transcriptURL);
+		// 音量(ラウドネス)を配信先の推奨(-16 LUFS)に整えてから保存させる。環境変数 TSUNAGU_NORMALIZE_LOUDNESS=1 の時だけ
+		// (既定はオフ。音声そのものを作り直すので、運営が決めてから入れる)。Castopod 側は、推奨の範囲に入っている
+		// 音声には手を加えず、整えられなかった時は元の音声のまま公開する
+		if (env.TSUNAGU_NORMALIZE_LOUDNESS === '1') create.set('normalize_loudness', 'yes');
 		if (params.chaptersURL) {
 			create.set('chapters-choice', 'remote-url');
 			create.set('chapters_remote_url', params.chaptersURL);

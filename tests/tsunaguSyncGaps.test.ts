@@ -329,6 +329,18 @@ describe('文字起こしの取り込み', () => {
 	});
 });
 
+describe('音量を整える指定', () => {
+	test('既定では送らない。TSUNAGU_NORMALIZE_LOUDNESS=1 の時だけ normalize_loudness=yes を送る', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7 }));
+		await publish('s1');
+		expect((posts(/^POST \/episodes$/)[0].form as URLSearchParams).has('normalize_loudness')).toBe(false);
+		env.TSUNAGU_NORMALIZE_LOUDNESS = '1';
+		await publish('s1');
+		expect((posts(/^POST \/episodes$/)[1].form as URLSearchParams).get('normalize_loudness')).toBe('yes');
+		delete env.TSUNAGU_NORMALIZE_LOUDNESS;
+	});
+});
+
 describe('RSS から取り込んだ番組の回の ID', () => {
 	test('Humming Studio の ID(UUID)はそのまま slug にする。URL などの ID は、ID から決まる短い名前にする', () => {
 		const uuid = '1a039e8f-bbfb-4b66-83e8-dcb7fa5fd458';
