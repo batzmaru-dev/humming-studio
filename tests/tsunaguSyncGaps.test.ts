@@ -365,6 +365,31 @@ describe('RSS から取り込んだ番組の回の ID', () => {
 	});
 });
 
+describe('「ラジオ経済で番組を紹介」をオフにした番組', () => {
+	test('フィードの正本が既に Castopod にある番組は、オフでも新しい回を送る(送らないと配信先に出ない)', async () => {
+		await saveShow(show('s1', { radioKeizaiOptIn: false, tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show', tsunaguFeedMigratedAt: '2026-12-01T00:00:00.000Z' }));
+		expect((await publish('s1')).status).toBe(201);
+		expect(posts(/^POST \/episodes$/)).toHaveLength(1);
+		expect((await getShow('s1'))?.episodes[0]).toMatchObject({ tsunaguEpisodeId: 100 });
+	});
+
+	test('オフで、自前のフィードで配信している番組は送らない(Castopod に番組も作らない)', async () => {
+		await saveShow(show('own', { radioKeizaiOptIn: false }));
+		await saveShow(show('linked', { radioKeizaiOptIn: false, tsunaguPodcastId: 7 })); // 番組はあるが、正本はまだ自前
+		await publish('own');
+		await publish('linked');
+		expect(sent).toHaveLength(0);
+		expect((await getShow('own'))?.episodes[0].tsunaguSyncPending).toBeUndefined();
+	});
+
+	test('オフでも、正本が Castopod の番組で送れなかった回は送り直しの対象にする', async () => {
+		const s = show('s1', { radioKeizaiOptIn: false, tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show', tsunaguFeedMigratedAt: '2026-12-01T00:00:00.000Z', episodes: [ep('f1', { tsunaguSyncPending: true })] });
+		await saveShow(s);
+		expect(needsTsunaguRetry(s)).toBe(true);
+		expect((await retryTsunaguPending('s1')).synced).toBe(1);
+	});
+});
+
 describe('何度送っても通らない回', () => {
 	test('上限の回数で自動の送り直しをやめ、運営に 1 回知らせる。後ろの回は止めない', async () => {
 		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [
