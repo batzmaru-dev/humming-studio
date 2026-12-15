@@ -38,6 +38,12 @@ export interface Episode {
 	tsunaguSyncPending?: boolean;
 	/** 送り直しに失敗した回数。上限(TSUNAGU_SYNC_MAX_ATTEMPTS)に達したら自動では送らず、運営が見る */
 	tsunaguSyncAttempts?: number;
+	/**
+	 * 回は つなぐホスティング に送れたが、文字起こしを取り込めていない(Castopod が文字起こしのファイルを
+	 * 取りに来た時の失敗)。立っている間は、定期の送り直しで取り込み直す。
+	 * 日本語は Apple Podcasts が文字起こしを自動で作らないので、取り込めていないと配信先に文字起こしが出ない。
+	 */
+	tsunaguTranscriptPending?: boolean;
 }
 
 export interface Show {
