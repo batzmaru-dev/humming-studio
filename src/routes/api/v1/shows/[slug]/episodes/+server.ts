@@ -108,7 +108,8 @@ export async function POST({ request, params }) {
 		try {
 			const linked = await ensureTsunaguPodcast(params.slug);
 			if (!linked?.tsunaguPodcastId) throw new Error('番組を つなぐホスティング に作れませんでした');
-			await syncEpisode(params.slug, linked.tsunaguPodcastId, episode, 220_000);
+			// Castopod は音声を取りに行き、音量を整えてから保存する(34 分の回で 2 分ほど)ので長めに待つ
+			await syncEpisode(params.slug, linked.tsunaguPodcastId, episode, 250_000);
 			// 前に送れなかった回などが残っていれば、時間に余裕がある時だけここで送り直す(無ければ定期の送り直しが送る)
 			if (Date.now() - startedAt < 60_000 && needsTsunaguRetry((await getShow(params.slug)) ?? show)) {
 				await retryTsunaguPending(params.slug, 150_000);
