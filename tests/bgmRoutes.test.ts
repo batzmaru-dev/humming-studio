@@ -9,6 +9,7 @@ import { BGM_DOWNLOAD_LIMITS, resetBgmRateLimitDb } from '$lib/server/bgmRateLim
 import { BGM_MESSAGES } from '$lib/server/bgmHttp';
 import * as apiCatalog from '../src/routes/api/v1/bgm/catalog/+server';
 import * as apiFile from '../src/routes/api/v1/bgm/file/+server';
+import * as publicCatalog from '../src/routes/api/v1/bgm/public-catalog/+server';
 import * as publicFile from '../src/routes/bgm/file/+server';
 import { load as pageLoad } from '../src/routes/bgm/+page.server';
 import { resetTestDb, testDb } from './shims/neon';
@@ -83,6 +84,25 @@ describe('GET /api/v1/bgm/catalog', () => {
 			expect(await body(res)).toEqual({ code: 'bgm_unavailable', message: BGM_MESSAGES.unavailable });
 		});
 	}
+});
+
+describe('GET /api/v1/bgm/public-catalog(Premiere のパネル用・サインイン不要)', () => {
+	test('サインインなしで、アプリ向けと同じ形の一覧を返し、CDN に 5 分持たせる', async () => {
+		stubPortal(() => jsonRes(200, PORTAL_CATALOG));
+		const res = await publicCatalog.GET();
+		expect(res.status).toBe(200);
+		expect(res.headers.get('cache-control')).toContain('s-maxage=300');
+		const b = await body(res);
+		expect(b.license).toEqual(PORTAL_CATALOG.license);
+		expect(b.tracks[0]).toMatchObject({ id: 'trk_cat_lofi_003', aiGenerated: false, cues: { bed: { sec: 32, loopSec: 32 } } });
+		expect(JSON.stringify(b)).not.toMatch(/https?:\/\//);
+	});
+	test('ポータルにつながらなければ 503 bgm_unavailable', async () => {
+		stubPortal(() => jsonRes(500, { ok: false, error: 'boom' }));
+		const res = await publicCatalog.GET();
+		expect(res.status).toBe(503);
+		expect((await body(res)).code).toBe('bgm_unavailable');
+	});
 });
 
 describe('GET /api/v1/bgm/file', () => {
