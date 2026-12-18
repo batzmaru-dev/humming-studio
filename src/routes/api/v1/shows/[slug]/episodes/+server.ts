@@ -1,4 +1,8 @@
 import { json, error } from '@sveltejs/kit';
+import { del } from '@vercel/blob';
+import { waitUntil } from '@vercel/functions';
+import { env } from '$env/dynamic/private';
+import { isOwnBlobURL } from '$lib/server/accountDeletionPlan';
 import { requireAuth } from '$lib/server/session';
 import { getShow, mutateShow, mutateUser, canPublish, LIMITS, type Episode } from '$lib/server/store';
 import { tsunaguHosting } from '$lib/server/tsunagu-hosting';
@@ -17,6 +21,40 @@ export const prerender = false;
 export const config = { maxDuration: 300 };
 
 class StorageLimitError extends Error {}
+
+/**
+ * 応答を返すまでに待つ時間。つなぐホスティングへ送る処理(音声の取得と音量の調整で 2 分ほど)は
+ * これを過ぎたら応答の後に続ける。アプリの通信は 60 秒で時間切れになるので、待たせると
+ * 「公開できませんでした」と出て、押し直すたびに同じ回が増える(2026-12-18 に実際に起きた)
+ */
+const RESPOND_WITHIN_MS = 15_000;
+/** 待つ時間。PUBLISH_RESPOND_WITHIN_MS で変えられる(テストと、困った時の調整用) */
+const respondWithinMs = () => Number(env.PUBLISH_RESPOND_WITHIN_MS) || RESPOND_WITHIN_MS;
+/**
+ * 応答の後も処理を続けられる環境か(Vercel の関数の中)。続けられない環境で先に応答を返すと、
+ * 送る処理が途中で切られて配信先に出るのが翌日の送り直しまで遅れるので、その時は終わるまで待つ
+ */
+function canContinueAfterResponse(): boolean {
+	const store = (globalThis as Record<symbol, unknown>)[Symbol.for('@vercel/request-context')] as
+		| { get?: () => { waitUntil?: unknown } | undefined }
+		| undefined;
+	return typeof store?.get?.()?.waitUntil === 'function' || Boolean(env.PUBLISH_RESPOND_WITHIN_MS);
+}
+/** この時間のうちに同じ内容でもう一度公開されたら、押し直しとみなして前の回を返す */
+const DUPLICATE_WINDOW_MS = 30 * 60_000;
+
+/** 押し直しで届いた同じ回(題名・大きさ・長さが同じで、公開したばかり)を探す */
+function recentDuplicate(episodes: Episode[], incoming: Episode, now: number): Episode | undefined {
+	return episodes.find(
+		(e) =>
+			e.status === 'published' &&
+			!e.external &&
+			e.title === incoming.title &&
+			e.bytes === incoming.bytes &&
+			Math.round(e.durationSec) === Math.round(incoming.durationSec) &&
+			now - new Date(e.pubDate).getTime() < DUPLICATE_WINDOW_MS
+	);
+}
 
 /**
  * エピソードを公開する。音声は先に POST /api/v1/upload(クライアントアップロード)で
@@ -84,10 +122,29 @@ export async function POST({ request, params }) {
 	if (sendToTsunagu) episode.tsunaguSyncPending = true;
 	const startedAt = Date.now();
 
+	// 押し直しの判定と追加は行ロックの中で行う(同時に 2 つ届いても 1 つしか入らない)
+	let duplicate: Episode | undefined;
 	const updated = await mutateShow(params.slug, (s) => {
+		duplicate = recentDuplicate(s.episodes, episode, startedAt);
+		if (duplicate) return null;
 		s.episodes.push(episode);
 		return s;
 	});
+	if (duplicate) {
+		// 前の回をそのまま返す。今回の分の計上と、上げ直された音声・文字起こしは片付ける
+		const kept: Episode = duplicate;
+		await mutateUser(show.ownerSub, (user) => {
+			user.storageUsed = Math.max(0, user.storageUsed - bytes);
+			return user;
+		});
+		for (const url of [body.audioURL, transcriptURL]) {
+			if (url && url !== kept.audioURL && url !== kept.transcriptURL && isOwnBlobURL(url)) {
+				await del(url).catch(() => {});
+			}
+		}
+		console.warn(`[publish] duplicate publish ignored for show=${params.slug} episode=${kept.id}`);
+		return json({ episode: kept, duplicate: true }, { status: 200 });
+	}
 	if (!updated) {
 		// 直前に番組が消えた場合は計上を戻す
 		await mutateUser(show.ownerSub, (user) => {
@@ -105,25 +162,38 @@ export async function POST({ request, params }) {
 	// ここが失敗してもレスポンスは失敗にしない(未送信のエピソードは運営が
 	// admin API の sync で送り直せる)。
 	if (sendToTsunagu) {
-		try {
-			const linked = await ensureTsunaguPodcast(params.slug);
-			if (!linked?.tsunaguPodcastId) throw new Error('番組を つなぐホスティング に作れませんでした');
-			// Castopod は音声を取りに行き、音量を整えてから保存する(34 分の回で 2 分ほど)ので長めに待つ
-			await syncEpisode(params.slug, linked.tsunaguPodcastId, episode, 250_000);
-			// 前に送れなかった回などが残っていれば、時間に余裕がある時だけここで送り直す(無ければ定期の送り直しが送る)
-			if (Date.now() - startedAt < 60_000 && needsTsunaguRetry((await getShow(params.slug)) ?? show)) {
-				await retryTsunaguPending(params.slug, 150_000);
+		const work = (async () => {
+			try {
+				const linked = await ensureTsunaguPodcast(params.slug);
+				if (!linked?.tsunaguPodcastId) throw new Error('番組を つなぐホスティング に作れませんでした');
+				// Castopod は音声を取りに行き、音量を整えてから保存する(34 分の回で 2 分ほど)ので長めに待つ
+				await syncEpisode(params.slug, linked.tsunaguPodcastId, episode, 250_000);
+				// 前に送れなかった回などが残っていれば、時間に余裕がある時だけここで送り直す(無ければ定期の送り直しが送る)
+				if (Date.now() - startedAt < 60_000 && needsTsunaguRetry((await getShow(params.slug)) ?? show)) {
+					await retryTsunaguPending(params.slug, 150_000);
+				}
+			} catch (e) {
+				const detail = e instanceof Error ? e.message : String(e);
+				console.error(`[tsunagu-hosting] episode sync failed for show=${params.slug} episode=${episode.id}:`, detail);
+				// 黙って消さない: 印は付いたままなので定期の送り直しが送る。運営にも知らせる
+				// (フィードの正本が Castopod の番組では、送れるまで配信先に出ない)
+				await reportSyncFailure(params.slug, `episode=${episode.id}: ${detail}`).catch(() => {});
 			}
-		} catch (e) {
-			const detail = e instanceof Error ? e.message : String(e);
-			console.error(`[tsunagu-hosting] episode sync failed for show=${params.slug} episode=${episode.id}:`, detail);
-			// 黙って消さない: 印は付いたままなので定期の送り直しが送る。運営にも知らせる
-			// (フィードの正本が Castopod の番組では、送れるまで配信先に出ない)
-			await reportSyncFailure(params.slug, `episode=${episode.id}: ${detail}`).catch(() => {});
+		})();
+		// 少しだけ待ち、終わらなければ応答の後に続ける(関数は maxDuration まで生きる)。
+		// 途中で打ち切られても「まだ送れていない」印が残るので、定期の送り直しが送る
+		if (canContinueAfterResponse()) {
+			waitUntil(work);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([work, new Promise((resolve) => (timer = setTimeout(resolve, respondWithinMs())))]);
+			clearTimeout(timer);
+		} else {
+			console.warn('[publish] waitUntil が使えないので、送り終えるまで応答を待ちます');
+			await work;
 		}
 	}
 
-	// 応答には、送った後の状態(つなぐホスティングの ID・印)を載せる
+	// 応答には、この時点の状態(送り終えていれば つなぐホスティングの ID、まだなら「送れていない」印)を載せる
 	const saved = (await getShow(params.slug))?.episodes.find((e) => e.id === episode.id) ?? episode;
 	return json({ episode: saved }, { status: 201 });
 }
