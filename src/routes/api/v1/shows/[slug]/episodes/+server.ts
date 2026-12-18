@@ -30,6 +30,16 @@ class StorageLimitError extends Error {}
 const RESPOND_WITHIN_MS = 15_000;
 /** 待つ時間。PUBLISH_RESPOND_WITHIN_MS で変えられる(テストと、困った時の調整用) */
 const respondWithinMs = () => Number(env.PUBLISH_RESPOND_WITHIN_MS) || RESPOND_WITHIN_MS;
+/**
+ * 応答の後も処理を続けられる環境か(Vercel の関数の中)。続けられない環境で先に応答を返すと、
+ * 送る処理が途中で切られて配信先に出るのが翌日の送り直しまで遅れるので、その時は終わるまで待つ
+ */
+function canContinueAfterResponse(): boolean {
+	const store = (globalThis as Record<symbol, unknown>)[Symbol.for('@vercel/request-context')] as
+		| { get?: () => { waitUntil?: unknown } | undefined }
+		| undefined;
+	return typeof store?.get?.()?.waitUntil === 'function' || Boolean(env.PUBLISH_RESPOND_WITHIN_MS);
+}
 /** この時間のうちに同じ内容でもう一度公開されたら、押し直しとみなして前の回を返す */
 const DUPLICATE_WINDOW_MS = 30 * 60_000;
 
@@ -172,10 +182,15 @@ export async function POST({ request, params }) {
 		})();
 		// 少しだけ待ち、終わらなければ応答の後に続ける(関数は maxDuration まで生きる)。
 		// 途中で打ち切られても「まだ送れていない」印が残るので、定期の送り直しが送る
-		waitUntil(work);
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		await Promise.race([work, new Promise((resolve) => (timer = setTimeout(resolve, respondWithinMs())))]);
-		clearTimeout(timer);
+		if (canContinueAfterResponse()) {
+			waitUntil(work);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([work, new Promise((resolve) => (timer = setTimeout(resolve, respondWithinMs())))]);
+			clearTimeout(timer);
+		} else {
+			console.warn('[publish] waitUntil が使えないので、送り終えるまで応答を待ちます');
+			await work;
+		}
 	}
 
 	// 応答には、この時点の状態(送り終えていれば つなぐホスティングの ID、まだなら「送れていない」印)を載せる

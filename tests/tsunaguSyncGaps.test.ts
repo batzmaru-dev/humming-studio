@@ -123,6 +123,7 @@ beforeEach(async () => {
 	env.CRON_SECRET = 'cron-secret';
 	vi.stubGlobal('fetch', vi.fn(fakeFetch));
 	vi.spyOn(console, 'error').mockImplementation(() => {});
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
 	await resetTestDb();
 	await testDb().exec(SCHEMA_SQL);
 });
