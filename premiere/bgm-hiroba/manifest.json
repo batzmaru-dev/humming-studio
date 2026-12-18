@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 5,
+  "id": "com.tsunagibito.bgmhiroba.direct",
+  "name": "BGM広場",
+  "version": "1.0.0",
+  "main": "index.html",
+  "host": { "app": "premierepro", "minVersion": "26.3.0" },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "bgmHiroba",
+      "label": { "default": "BGM広場" },
+      "minimumSize": { "width": 280, "height": 320 },
+      "maximumSize": { "width": 2000, "height": 2000 },
+      "preferredDockedSize": { "width": 360, "height": 560 },
+      "preferredFloatingSize": { "width": 380, "height": 640 },
+      "icons": [
+        { "width": 23, "height": 23, "path": "icons/panel.png", "scale": [1, 2], "theme": ["all"], "species": ["generic"] }
+      ]
+    }
+  ],
+  "icons": [
+    { "width": 48, "height": 48, "path": "icons/plugin.png", "scale": [1, 2], "theme": ["all"], "species": ["pluginList"] }
+  ],
+  "requiredPermissions": {
+    "network": { "domains": ["https://humming-studio.com", "https://tsunagibito-bgm.s3.ap-northeast-1.amazonaws.com"] },
+    "localFileSystem": "plugin"
+  }
+}
