@@ -42,6 +42,8 @@ let leftover: Record<string, number> = {};
 let nextEpisodeId = 100;
 /** Castopod の応答の has_transcript(undefined = 古い Castopod。項目を返さない) */
 let hasTranscript: boolean | undefined;
+/** Castopod が回を作っている最中(音声の取得と音量の調整)に挟む処理 */
+let whileCreating: (() => Promise<void>) | undefined;
 
 async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
 	const url = String(input);
@@ -65,6 +67,7 @@ async function fakeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
 	if (method === 'POST' && path === '/episodes') {
 		const slug = String(form!.get('slug'));
 		if (leftover[slug]) return new Response('An episode with the same slug already exists in this podcast.', { status: 409 });
+		await whileCreating?.();
 		return Response.json({ id: nextEpisodeId++, slug, title: 't', audio_url: '', cover_url: '' });
 	}
 	if (method === 'POST' && /^\/episodes\/\d+\/publish$/.test(path)) {
@@ -108,6 +111,8 @@ beforeEach(async () => {
 	leftover = {};
 	nextEpisodeId = 100;
 	hasTranscript = undefined;
+	whileCreating = undefined;
+	delete env.PUBLISH_RESPOND_WITHIN_MS;
 	env.TSUNAGU_HOSTING_BASE_URL = BASE;
 	env.TSUNAGU_HOSTING_USERNAME = 'test-user';
 	env.TSUNAGU_HOSTING_PASSWORD = 'test-password';
@@ -335,7 +340,7 @@ describe('音量を整える指定', () => {
 		await publish('s1');
 		expect((posts(/^POST \/episodes$/)[0].form as URLSearchParams).get('normalize_loudness')).toBe('yes');
 		env.TSUNAGU_NORMALIZE_LOUDNESS = '0';
-		await publish('s1');
+		await publish('s1', { title: '次の回' });
 		expect((posts(/^POST \/episodes$/)[1].form as URLSearchParams).has('normalize_loudness')).toBe(false);
 		delete env.TSUNAGU_NORMALIZE_LOUDNESS;
 	});
@@ -502,5 +507,89 @@ describe('番組の設定(カテゴリ・言語・露骨な表現の有無)', ()
 		const f = posts(/^POST \/episodes\/31$/)[0].form as URLSearchParams;
 		expect(f.get('chapters_remote_url')).toBe('https://humming-studio.com/feed/s1/chapters/e1.json');
 		expect(f.has('description')).toBe(false);
+	});
+});
+
+// 2026-12-18: 公開に 2 分ほどかかり(音量の調整)、アプリが 60 秒で「公開できませんでした」と出した。
+// 押し直すたびに同じ回が増え、消した回のうち「Castopod がまだ作っている最中だった回」が配信先にだけ残った
+describe('公開に時間がかかる時(押し直し・作成中の削除)', () => {
+	const until = async (ok: () => Promise<boolean>) => {
+		for (let i = 0; i < 200; i++) {
+			if (await ok()) return;
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		throw new Error('待っても条件を満たさなかった');
+	};
+
+	test('Castopod の作成を待たずに応答を返し、作成は応答の後に終える', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show' }));
+		env.PUBLISH_RESPOND_WITHIN_MS = '30';
+		let release = () => {};
+		whileCreating = () => new Promise<void>((r) => (release = r));
+
+		const res = await publish('s1');
+		expect(res.status).toBe(201);
+		const body = await res.json();
+		expect(body.episode.tsunaguSyncPending).toBe(true);
+		expect(body.episode.tsunaguEpisodeId).toBeUndefined();
+
+		release();
+		await until(async () => Boolean((await getShow('s1'))!.episodes[0].tsunaguEpisodeId));
+		const saved = (await getShow('s1'))!.episodes[0];
+		expect(saved.tsunaguEpisodeId).toBe(100);
+		expect(saved.tsunaguSyncPending).toBeUndefined();
+	});
+
+	test('同じ回をもう一度公開しても増えない(前の回を返し、Castopod にも 1 回しか作らない)', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show' }));
+		const first = await (await publish('s1')).json();
+		const again = await publish('s1', { audioURL: 'https://blob.example.test/audio/retry.m4a' });
+		expect(again.status).toBe(200);
+		const body = await again.json();
+		expect(body.duplicate).toBe(true);
+		expect(body.episode.id).toBe(first.episode.id);
+		expect((await getShow('s1'))!.episodes).toHaveLength(1);
+		expect(posts(/^POST \/episodes$/)).toHaveLength(1);
+	});
+
+	test('題名や長さが違えば別の回として公開する', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show' }));
+		await publish('s1');
+		expect((await publish('s1', { title: '次の回' })).status).toBe(201);
+		expect((await publish('s1', { durationSec: 90 })).status).toBe(201);
+		expect((await getShow('s1'))!.episodes).toHaveLength(3);
+	});
+
+	test('30 分より前に公開した同じ内容の回は、押し直しとみなさない', async () => {
+		const old = new Date(Date.now() - 31 * 60_000).toISOString();
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show', episodes: [ep('e1', { title: '新しい回', bytes: 1000, durationSec: 60, pubDate: old, tsunaguEpisodeId: 50 })] }));
+		expect((await publish('s1')).status).toBe(201);
+		expect((await getShow('s1'))!.episodes).toHaveLength(2);
+	});
+
+	test('Castopod が作っている最中に消した回は、作り終えた後に Castopod からも消す', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show' }));
+		whileCreating = async () => {
+			whileCreating = undefined;
+			const id = (await getShow('s1'))!.episodes[0].id;
+			const res = await call(episodeDELETE as never, 'DELETE', `/api/v1/shows/s1/episodes/${id}`, { slug: 's1', id });
+			expect(res.status).toBeLessThan(300);
+		};
+		await publish('s1');
+		expect((await getShow('s1'))!.episodes).toHaveLength(0);
+		expect(posts(/^POST \/episodes\/100\/delete$/)).toHaveLength(1);
+	});
+
+	test('Castopod が作っている最中に書き換えたショーノートは、作り終えた後に届ける', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show' }));
+		whileCreating = async () => {
+			whileCreating = undefined;
+			const id = (await getShow('s1'))!.episodes[0].id;
+			await call(episodePATCH as never, 'PATCH', `/api/v1/shows/s1/episodes/${id}`, { slug: 's1', id }, { notes: '書き換えたノート' });
+		};
+		await publish('s1');
+		const updates = posts(/^POST \/episodes\/100$/);
+		expect(updates).toHaveLength(1);
+		expect(String((updates[0].form as URLSearchParams).get('description'))).toContain('書き換えたノート');
 	});
 });

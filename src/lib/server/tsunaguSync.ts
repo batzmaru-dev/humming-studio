@@ -287,9 +287,16 @@ export async function syncEpisode(slug: string, podcastId: number, episode: Epis
 		timeoutMs
 	});
 	let transcriptMissing = false;
+	// 送っているあいだ(音声の取得と音量の調整で 2 分ほど)に、こちらで消された・書き換えられた回の後始末
+	let deletedMeanwhile = false;
+	let edited: { title: string; notes: string; chapters: Episode['chapters'] } | undefined;
 	await mutateShow(slug, (s) => {
 		const ep = s.episodes.find((e) => e.id === episode.id);
+		if (!ep) deletedMeanwhile = true;
 		if (ep) {
+			if (ep.title !== episode.title || ep.notes !== episode.notes) {
+				edited = { title: ep.title, notes: ep.notes, chapters: ep.chapters };
+			}
 			ep.tsunaguEpisodeId = synced.id;
 			delete ep.tsunaguSyncPending;
 			delete ep.tsunaguSyncAttempts;
@@ -305,6 +312,26 @@ export async function syncEpisode(slug: string, podcastId: number, episode: Epis
 		}
 		return s;
 	});
+	if (deletedMeanwhile) {
+		// 作っているあいだに消された回は、Castopod に残さない(残すと配信先にだけ出続ける。
+		// 削除の時点では Castopod にまだ無く、消す対象が見つからなかった)
+		await deleteSyncedEpisode(slug, podcastId, { tsunaguEpisodeId: synced.id, episodeId: episode.id });
+		return;
+	}
+	if (edited) {
+		// 作っているあいだに書き換えられた題名・ショーノートを届ける(送ったのは書き換える前の内容)
+		const now: { title: string; notes: string; chapters: Episode['chapters'] } = edited;
+		try {
+			await tsunaguHosting.updateEpisode({
+				tsunaguEpisodeId: synced.id,
+				title: now.title,
+				description: notesWithChapters(now.notes, now.chapters ?? []),
+				fallbackTitle: now.title
+			});
+		} catch (e) {
+			console.error(`[tsunagu-hosting] episode update after sync failed for show=${slug} episode=${episode.id}:`, e instanceof Error ? e.message : e);
+		}
+	}
 	if (transcriptMissing) {
 		await notifySlack(
 			`⚠️ 回は つなぐホスティング に送れましたが、文字起こしを取り込めませんでした(show=${slug} episode=${episode.id})。定期の送り直しで取り込み直します。`
