@@ -57,6 +57,8 @@ export const config = { maxDuration: 300 };
  *            こちらの値(RSS インポートの既定値など)が Castopod と違うので、送る前にこちらの値を GET で確かめること。
  *        { action: "syncChapters", slug }
  *          → 送信済みの回のうちチャプターのある回に、チャプター(podcast:chapters)の URL を付ける。説明文は変えない。
+ *        { action: "syncNotes", slug }
+ *          → 送信済みの回の説明文を、今の形(改行を保つ)で送り直す。slug は必須。
  *        { action: "retry", slug }
  *          → 送れていない物(公開時に失敗した回・消せていない回・メール・カバー・カテゴリ等)を送り直す。
  *            定期の実行(/api/v1/cron/tsunagu-retry)と同じ処理。
@@ -152,6 +154,29 @@ export async function POST({ request }: { request: Request }) {
 				results.push({ episodeId: episode.id, ok: true });
 			} catch (e) {
 				console.error(`[tsunagu-hosting] chapters sync failed for show=${slug} episode=${episode.id}:`, e instanceof Error ? e.message : e);
+				results.push({ episodeId: episode.id, ok: false });
+			}
+		}
+		return json({ slug, results });
+	}
+
+	if (body.action === 'syncNotes') {
+		// 送信済みの回の説明文を、今の形(改行を保つ・チャプターを足す)で送り直す。
+		// 改行が 1 行に詰まって配信されていた回を直すのに使う。slug は必須
+		if (!tsunaguHosting.configured()) throw error(503, 'tsunagu hosting is not configured');
+		const show = (await getShow(slug))!;
+		const results: { episodeId: string; ok: boolean }[] = [];
+		for (const episode of show.episodes) {
+			if (!episode.tsunaguEpisodeId || episode.status !== 'published') continue;
+			try {
+				await tsunaguHosting.updateEpisode({
+					tsunaguEpisodeId: episode.tsunaguEpisodeId,
+					description: notesWithChapters(episode.notes, episode.chapters ?? []),
+					fallbackTitle: episode.title
+				});
+				results.push({ episodeId: episode.id, ok: true });
+			} catch (e) {
+				console.error(`[tsunagu-hosting] notes sync failed for show=${slug} episode=${episode.id}:`, e instanceof Error ? e.message : e);
 				results.push({ episodeId: episode.id, ok: false });
 			}
 		}

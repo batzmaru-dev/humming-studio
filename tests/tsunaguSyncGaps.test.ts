@@ -7,7 +7,7 @@
 // Castopod への通信は fetch を差し替えて中身だけ見る。
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import sharp from 'sharp';
-import { chapterLines, chaptersJson, hasTimestamps, notesWithChapters } from '$lib/podcastChapters';
+import { chapterLines, chaptersJson, hasTimestamps, keepLineBreaks, notesWithChapters } from '$lib/podcastChapters';
 import { TSUNAGU_SYNC_MAX_ATTEMPTS, needsTsunaguRetry, retryTsunaguPending } from '$lib/server/tsunaguSync';
 import { tsunaguEpisodeSlug } from '$lib/server/tsunagu-hosting';
 import { planShowRemoval } from '$lib/server/accountDeletionPlan';
@@ -21,6 +21,7 @@ import { GET as cronGET } from '../src/routes/api/v1/cron/tsunagu-retry/+server'
 import { POST as adminPOST } from '../src/routes/api/v1/admin/tsunagu/+server';
 import { env } from './shims/env';
 import { resetTestDb, testDb } from './shims/neon';
+import { deleted } from './shims/blob';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -156,7 +157,8 @@ describe('チャプターを配信先へ届ける形', () => {
 	test('ショーノートに既にタイムスタンプがある回には重ねて足さない', () => {
 		const notes = '00:00:00 自己紹介 00:00:34 韓国文化の紹介 00:01:57 書店の紹介';
 		expect(hasTimestamps(notes)).toBe(true);
-		expect(notesWithChapters(notes, three)).toBe(notes);
+		// 足さないが、書かれた改行は配信先でも改行のまま出るようにする
+		expect(notesWithChapters(notes, three)).toBe(keepLineBreaks(notes));
 		expect(hasTimestamps('12:30 に集合して 14:00 に解散')).toBe(false);
 	});
 
@@ -592,5 +594,63 @@ describe('公開に時間がかかる時(押し直し・作成中の削除)', ()
 		const updates = posts(/^POST \/episodes\/100$/);
 		expect(updates).toHaveLength(1);
 		expect(String((updates[0].form as URLSearchParams).get('description'))).toContain('書き換えたノート');
+	});
+});
+
+// 2026-12-20: 利用者の操作を一手ずつ分解して見つけた穴
+describe('操作を分解して見つけた穴(2026-12-20)', () => {
+	const BLOB = 'https://store.public.blob.vercel-storage.com';
+
+	test('説明文の改行は、行末に空白 2 つを足して配信先でも改行のまま出す(空行と 1 行の文はそのまま)', () => {
+		expect(keepLineBreaks('概要です。\n\n00:00:02 番組紹介\n00:00:29 話題\n00:01:42 まとめ')).toBe(
+			'概要です。\n\n00:00:02 番組紹介  \n00:00:29 話題  \n00:01:42 まとめ'
+		);
+		expect(keepLineBreaks('1 行だけ')).toBe('1 行だけ');
+		expect(keepLineBreaks('a  \nb\r\nc')).toBe('a  \nb  \nc');
+	});
+
+	test('公開で送る説明文は、アプリが書いたチャプターの一覧の改行を保つ', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show' }));
+		await publish('s1', { notes: '概要\n\n00:00:02 a\n00:00:29 b\n00:01:42 c' });
+		const form = posts(/^POST \/episodes$/)[0].form as URLSearchParams;
+		expect(form.get('description')).toBe('概要\n\n00:00:02 a  \n00:00:29 b  \n00:01:42 c');
+	});
+
+	test('回を作っている最中に番組ごと消されたら、作り終えた回を Castopod から消す', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, tsunaguPodcastHandle: 'my_show' }));
+		whileCreating = async () => {
+			whileCreating = undefined;
+			await testDb().query("DELETE FROM shows WHERE slug = 's1'");
+		};
+		await publish('s1');
+		expect(posts(/^POST \/episodes\/100\/delete$/)).toHaveLength(1);
+	});
+
+	test('他の番組が使っている音声の URL では公開できない(消す時に他人の音声が消えるのを防ぐ)', async () => {
+		const theirs = `${BLOB}/audio/theirs.m4a`;
+		await saveShow(show('victim', { ownerSub: 'someone', episodes: [ep('v1', { audioURL: theirs })] }));
+		await saveShow(show('s1', { radioKeizaiOptIn: false }));
+		const res = await publish('s1', { audioURL: theirs }).catch((e) => e);
+		expect(res.status).toBe(409);
+		expect((await getShow('s1'))!.episodes).toHaveLength(0);
+	});
+
+	test('同じ URL での押し直しは通し、前の回を返す', async () => {
+		const mine = `${BLOB}/audio/mine.m4a`;
+		await saveShow(show('s1', { radioKeizaiOptIn: false }));
+		expect((await publish('s1', { audioURL: mine })).status).toBe(201);
+		const again = await publish('s1', { audioURL: mine });
+		expect(again.status).toBe(200);
+		expect((await getShow('s1'))!.episodes).toHaveLength(1);
+	});
+
+	test('回を消す時、他の番組がまだ使っている音声は消さない', async () => {
+		const shared = `${BLOB}/audio/shared.m4a`;
+		await saveShow(show('victim', { ownerSub: 'someone', episodes: [ep('v1', { audioURL: shared })] }));
+		await saveShow(show('s1', { radioKeizaiOptIn: false, episodes: [ep('e1', { audioURL: shared }), ep('e2', { audioURL: `${BLOB}/audio/own.m4a` })] }));
+		deleted.length = 0;
+		await call(episodeDELETE as never, 'DELETE', '/api/v1/shows/s1/episodes/e1', { slug: 's1', id: 'e1' });
+		await call(episodeDELETE as never, 'DELETE', '/api/v1/shows/s1/episodes/e2', { slug: 's1', id: 'e2' });
+		expect(deleted).toEqual([`${BLOB}/audio/own.m4a`]);
 	});
 });

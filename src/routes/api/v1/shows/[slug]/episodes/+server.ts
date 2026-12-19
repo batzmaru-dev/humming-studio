@@ -4,7 +4,7 @@ import { waitUntil } from '@vercel/functions';
 import { env } from '$env/dynamic/private';
 import { isOwnBlobURL } from '$lib/server/accountDeletionPlan';
 import { requireAuth } from '$lib/server/session';
-import { getShow, mutateShow, mutateUser, canPublish, LIMITS, type Episode } from '$lib/server/store';
+import { blobReferenced, getShow, mutateShow, mutateUser, canPublish, LIMITS, type Episode } from '$lib/server/store';
 import { tsunaguHosting } from '$lib/server/tsunagu-hosting';
 import {
 	distributesViaTsunagu,
@@ -44,7 +44,11 @@ function canContinueAfterResponse(): boolean {
 const DUPLICATE_WINDOW_MS = 30 * 60_000;
 
 /** 押し直しで届いた同じ回(題名・大きさ・長さが同じで、公開したばかり)を探す */
-function recentDuplicate(episodes: Episode[], incoming: Episode, now: number): Episode | undefined {
+function recentDuplicate(
+	episodes: Episode[],
+	incoming: Pick<Episode, 'title' | 'bytes' | 'durationSec'>,
+	now: number
+): Episode | undefined {
 	return episodes.find(
 		(e) =>
 			e.status === 'published' &&
@@ -81,6 +85,22 @@ export async function POST({ request, params }) {
 			: undefined;
 	const transcriptType =
 		transcriptURL && typeof body.transcriptType === 'string' ? body.transcriptType : undefined;
+
+	// 既にどこかの番組が使っているファイルの URL は受け取らない。受け取ると、この回を消した時
+	// (または押し直しの片付けで)他の番組の音声・文字起こし・アートワークが消える。
+	// 同じ回の押し直し(同じ URL をもう一度送ってきた)だけは通し、下で前の回を返す
+	const resend = recentDuplicate(
+		show.episodes.filter((e) => e.audioURL === body.audioURL),
+		{ title: body.title, bytes, durationSec: Number(body.durationSec) || 0 },
+		Date.now()
+	);
+	if (!resend) {
+		for (const url of [body.audioURL, transcriptURL]) {
+			if (url && isOwnBlobURL(url) && (await blobReferenced(url))) {
+				throw error(409, 'この音声(または文字起こし)のファイルは、既に別の回で使われています');
+			}
+		}
+	}
 
 	// ストレージはメンバーが公開しても番組オーナーに計上する(上限管理を一元化)。
 	// 上限チェックと計上は行ロック内で原子的に行う(同時公開でも超過しない)
@@ -138,7 +158,7 @@ export async function POST({ request, params }) {
 			return user;
 		});
 		for (const url of [body.audioURL, transcriptURL]) {
-			if (url && url !== kept.audioURL && url !== kept.transcriptURL && isOwnBlobURL(url)) {
+			if (url && url !== kept.audioURL && url !== kept.transcriptURL && isOwnBlobURL(url) && !(await blobReferenced(url))) {
 				await del(url).catch(() => {});
 			}
 		}
