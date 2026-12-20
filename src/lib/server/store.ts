@@ -384,6 +384,15 @@ export async function saveShow(show: Show): Promise<void> {
 }
 
 /** 番組ドキュメントの原子的更新(行ロック)。番組が無ければ null */
+/**
+ * その URL のファイルを、どこかの番組(回の音声・文字起こし・アートワーク)が使っているか。
+ * ファイルを消す前と、公開で URL を受け取る時に確かめる(他の番組のファイルを指す URL を渡して消させない)
+ */
+export async function blobReferenced(url: string): Promise<boolean> {
+	const rows = await query('SELECT 1 FROM shows WHERE position($1 in doc::text) > 0 LIMIT 1', [url]);
+	return rows.length > 0;
+}
+
 export async function mutateShow(
 	slug: string,
 	mutator: (show: Show) => Show | null

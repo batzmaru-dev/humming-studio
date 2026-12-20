@@ -2,7 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import { isOwnBlobURL } from '$lib/server/accountDeletionPlan';
 import { del } from '@vercel/blob';
 import { requireAuth } from '$lib/server/session';
-import { getShow, mutateShow, mutateUser, canPublish, type Episode } from '$lib/server/store';
+import { blobReferenced, getShow, mutateShow, mutateUser, canPublish, type Episode } from '$lib/server/store';
 import { tsunaguHosting } from '$lib/server/tsunagu-hosting';
 import { deleteSyncedEpisode } from '$lib/server/tsunaguSync';
 import { notesWithChapters } from '$lib/podcastChapters';
@@ -96,13 +96,14 @@ export async function DELETE({ request, params }) {
 		});
 
 		try {
-			await del(episode.audioURL);
+			// 他の回・他の番組がまだ使っているファイルは消さない(この回は上で番組から外してある)
+			if (isOwnBlobURL(episode.audioURL) && !(await blobReferenced(episode.audioURL))) await del(episode.audioURL);
 		} catch {
 			// Blob が既に無い場合は無視
 		}
 	}
 	// 文字起こし(VTT)も消す。以前は音声だけ消していて、文字起こしのファイルが残っていた
-	if (isOwnBlobURL(episode.transcriptURL)) {
+	if (isOwnBlobURL(episode.transcriptURL) && !(await blobReferenced(episode.transcriptURL))) {
 		try {
 			await del(episode.transcriptURL);
 		} catch {

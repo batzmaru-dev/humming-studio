@@ -51,13 +51,30 @@ function markdownLines(lines: string): string {
 		.join('  \n');
 }
 
+/**
+ * 利用者が書いた改行を、配信先でも改行のまま出す。配信サーバー(Castopod)は説明文を Markdown として
+ * HTML にするので、改行 1 つは空白になって前後の行がつながる(チャプターの一覧が 1 行に詰まっていた)。
+ * 行末に空白 2 つ(Markdown の改行)を足す。空行(段落の区切り)と、書かれた記号はそのままにする
+ */
+export function keepLineBreaks(notes: string): string {
+	const lines = notes.replace(/\r\n?/g, '\n').split('\n');
+	return lines
+		.map((line, i) => {
+			const next = lines[i + 1];
+			if (line.trim() === '' || next === undefined || next.trim() === '') return line;
+			return `${line.replace(/\s+$/, '')}  `;
+		})
+		.join('\n');
+}
+
 /** 配信先へ送る説明文。チャプターがあり、ショーノートにタイムスタンプが無ければ末尾に足す */
 export function notesWithChapters(notes: string, chapters: readonly Chapter[]): string {
-	if (hasTimestamps(notes)) return notes;
+	const body = keepLineBreaks(notes);
+	if (hasTimestamps(notes)) return body;
 	const lines = chapterLines(chapters);
-	if (!lines) return notes;
+	if (!lines) return body;
 	const block = markdownLines(lines);
-	return notes.trim() ? `${notes.trimEnd()}\n\n${block}` : block;
+	return body.trim() ? `${body.trimEnd()}\n\n${block}` : block;
 }
 
 /** podcast:chapters の JSON(https://github.com/Podcastindex-org/podcast-namespace/blob/main/chapters/jsonChapters.md) */

@@ -290,7 +290,7 @@ export async function syncEpisode(slug: string, podcastId: number, episode: Epis
 	// 送っているあいだ(音声の取得と音量の調整で 2 分ほど)に、こちらで消された・書き換えられた回の後始末
 	let deletedMeanwhile = false;
 	let edited: { title: string; notes: string; chapters: Episode['chapters'] } | undefined;
-	await mutateShow(slug, (s) => {
+	const showAfter = await mutateShow(slug, (s) => {
 		const ep = s.episodes.find((e) => e.id === episode.id);
 		if (!ep) deletedMeanwhile = true;
 		if (ep) {
@@ -312,6 +312,8 @@ export async function syncEpisode(slug: string, podcastId: number, episode: Epis
 		}
 		return s;
 	});
+	// 番組ごと消された時(番組の削除・退会)は上の処理が呼ばれないので、ここで拾う
+	if (!showAfter) deletedMeanwhile = true;
 	if (deletedMeanwhile) {
 		// 作っているあいだに消された回は、Castopod に残さない(残すと配信先にだけ出続ける。
 		// 削除の時点では Castopod にまだ無く、消す対象が見つからなかった)

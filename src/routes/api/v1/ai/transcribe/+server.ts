@@ -2,6 +2,8 @@ import { json, error } from '@sveltejs/kit';
 import { del } from '@vercel/blob';
 import { env } from '$env/dynamic/private';
 import { requireAuth } from '$lib/server/session';
+import { isOwnBlobURL } from '$lib/server/accountDeletionPlan';
+import { blobReferenced } from '$lib/server/store';
 import { verifyProOrGrant } from '$lib/server/pro';
 import {
 	addTranscriptionUsage,
@@ -101,7 +103,8 @@ export async function POST({ request }) {
 	const result = await openaiRes.json();
 
 	// 文字起こし用の一時チャンクは使い終わったら消す(ベストエフォート)
-	del(body.audioURL).catch(() => {});
+	// 番組が使っているファイル(公開済みの音声など)の URL を渡されても消さない
+	if (isOwnBlobURL(body.audioURL) && !(await blobReferenced(body.audioURL))) del(body.audioURL).catch(() => {});
 
 	// メータリング(whisper の実測 duration があれば優先)
 	const measured = Number(result.duration) || durationSec;
