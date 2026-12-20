@@ -503,6 +503,16 @@ describe('番組の設定(カテゴリ・言語・露骨な表現の有無)', ()
 		await expect(admin({ action: 'syncMeta', slug: 's1', fields: ['title'] })).rejects.toMatchObject({ status: 400 });
 	});
 
+	test('運営用 API の syncNotes は、送信済みの回の説明文を改行を保つ形で送り直す', async () => {
+		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [
+			ep('e1', { tsunaguEpisodeId: 31, notes: '00:00:02 a\n00:00:29 b\n00:01:42 c' }),
+			ep('e2', { notes: 'まだ送っていない回' })
+		] }));
+		expect((await (await admin({ action: 'syncNotes', slug: 's1' })).json()).results).toEqual([{ episodeId: 'e1', ok: true }]);
+		const sentForm = posts(/^POST \/episodes\/31$/)[0].form as URLSearchParams;
+		expect(sentForm.get('description')).toBe('00:00:02 a  \n00:00:29 b  \n00:01:42 c');
+	});
+
 	test('運営用 API の syncChapters は、送信済みでチャプターのある回にだけ URL を付ける(説明文は送らない)', async () => {
 		const chapters = [{ start: 0, title: 'a' }, { start: 60, title: 'b' }, { start: 120, title: 'c' }];
 		await saveShow(show('s1', { tsunaguPodcastId: 7, episodes: [ep('e1', { tsunaguEpisodeId: 31, chapters }), ep('e2', { tsunaguEpisodeId: 32 }), ep('e3', { chapters })] }));

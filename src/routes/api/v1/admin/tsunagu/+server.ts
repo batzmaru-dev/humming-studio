@@ -1,5 +1,6 @@
 import { json, error } from '@sveltejs/kit';
 import { isAdmin } from '$lib/server/pro';
+import { notesWithChapters } from '$lib/podcastChapters';
 import { getShow, listShowSlugs, mutateShow } from '$lib/server/store';
 import {
 	publicFeedUrl,
