@@ -6,6 +6,34 @@
     <description>Humming Studio (Mac版) アップデート情報</description>
     <language>ja</language>
     <item>
+      <title>1.1.6 (150)</title>
+      <description><![CDATA[
+        <h3>バージョン 1.1.2 以前をお使いの方へ</h3>
+        <p><b>このアップデートは、アプリ内からはインストールできません</b>(1.1.2 以前の不具合で、ダウンロード後に失敗します)。お手数ですが <a href="https://humming-studio.com/">humming-studio.com</a> の「Mac 版をダウンロード」から新しい版を入手し、「アプリケーション」フォルダの HummingStudio を置き換えてください。収録・編集済みのデータはそのまま残ります。1.1.3 以降は、アプリ内からアップデートできます。</p>
+        <h3>1.1.6 の変更</h3>
+        <ul>
+          <li>公開の画面で、ショーノート(エピソードの説明)を書いて直せるようになりました。「ショーノートを作る」で作った概要が最初から入ります</li>
+          <li>公開したエピソードを削除する前に、確認が出るようになりました</li>
+          <li>アートワークを送れなかった時に、その場でお知らせするようにしました</li>
+          <li>カメラの録画が始まらない・遅れて始まる不具合を直しました</li>
+          <li>マイクを3本以上使う「マイクのみ」の収録で、マイクごとの音声が保存されない不具合を直しました</li>
+          <li>動画に写っている顔から、人物枠を自動で置けるようになりました</li>
+          <li>動画の画質(高画質 / 標準 / 軽量)を選べるようになりました</li>
+          <li>収録の一覧に、長さ・サムネイル・検索・並べ替えを追加しました</li>
+          <li>アプリの容量を小さくしました(ダウンロードは約 2GB から約 460MB に)</li>
+        </ul>
+      ]]></description>
+      <pubDate>Thu, 31 Dec 2026 21:17:19 +0900</pubDate>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure
+        url="https://iprukt1z2pyeb6bl.public.blob.vercel-storage.com/HummingStudio-1.1.6-b150.dmg"
+        sparkle:version="150"
+        sparkle:shortVersionString="1.1.6"
+        length="464750455"
+        type="application/octet-stream"
+        sparkle:edSignature="cZGQpUm1X0IheRgOhv2ItUcoazmgNlLMQOm1EA09VZMJpcXzlx03ZM0m8AbKFGD/YSYXsQa/6m9cV+Y5nxdWAA==" />
+    </item>
+    <item>
       <title>1.1.5 (124)</title>
       <description><![CDATA[
         <h3>バージョン 1.1.2 以前をお使いの方へ</h3>
