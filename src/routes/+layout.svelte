@@ -1,11 +1,24 @@
 <script lang="ts">
 	import '../app.css';
 	import { injectAnalytics } from '@vercel/analytics/sveltekit';
+	import { env } from '$env/dynamic/public';
 	import { page } from '$app/state';
 	let { children } = $props();
 
 	// Vercel Web Analytics(訪問数・ページ別・参照元などをダッシュボードで集計)
 	injectAnalytics();
+
+	// GA4。測定IDは PUBLIC_GA_ID(Vercel の Production にだけ入れてある)。
+	// 未設定ならタグ自体を出さないので、ローカル・プレビューの閲覧は本番の数字に混ざらない。
+	// 形式を検証してから文字列に埋める(env 経由とはいえ {@html} に入れるため)。
+	// 注意: src/routes/+layout.ts が prerender = true なので、この値はビルド時に
+	// HTML へ焼き込まれる。Vercel の環境変数を足した・変えただけでは反映されず、
+	// 再ビルドが要る($env/dynamic/public でも同じ)。
+	// SPA の画面遷移は GA4 側の拡張計測機能「ページの変更(履歴のイベント)」が拾うので、
+	// こちらから page_view を送り直さない(送ると二重になる)。
+	const gaId = $derived(
+		/^G-[A-Z0-9]{6,15}$/.test(env.PUBLIC_GA_ID ?? '') ? env.PUBLIC_GA_ID : null
+	);
 
 	// トップ & 媒体専用LP(/keizai)は独自の自前ヘッダー/フッターを使うため、
 	// 共通のダークなヘッダー/フッターはこれらでは出さない。他ページは従来どおり。
@@ -13,6 +26,13 @@
 		['/', '/keizai'].includes(page.url.pathname)
 	);
 </script>
+
+<svelte:head>
+	{#if gaId}
+		{@html `<script async src="https://www.googletagmanager.com/gtag/js?id=${gaId}"></script>`}
+		{@html `<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','${gaId}');</script>`}
+	{/if}
+</svelte:head>
 
 <div class="flex min-h-screen flex-col">
 	{#if !ownChrome}
